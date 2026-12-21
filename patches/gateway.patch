@@ -1,0 +1,471 @@
+diff --git a/app/adapters.py b/app/adapters.py
+index e60c9fe..32d300c 100644
+--- a/app/adapters.py
++++ b/app/adapters.py
+@@ -60,6 +60,9 @@ def _build_hagb(ch, spec, vnc_pwd, vpn_net):
+         "network": vpn_net,
+         "restart_policy": {"Name": "unless-stopped"},
+     }
++    if env.get("CHROMIUM"):
++        kw["environment"]["LOGIN_URL"] = ch["server"]
++        kw["extra_hosts"] = {"localhost.sangfor.com.cn": "127.0.0.1"}
+     return _apply_spec_hostcfg(kw, spec)
+ 
+ 
+diff --git a/app/adapters.yaml b/app/adapters.yaml
+index f08eb44..792615e 100644
+--- a/app/adapters.yaml
++++ b/app/adapters.yaml
+@@ -31,7 +31,7 @@ adapters:
+     # SIGBUS → 客户端崩溃重启、一连接就跳回服务器地址页(2026-09-21 core 实锤)。tmpfs 按需占用。
+     shm_size_mb: 512
+ 
+-  atrust:
++  atrust: &atrust
+     label: aTrust
+     desc: 深信服 aTrust，在登录窗口手动登录
+     runtime: hagb
+@@ -42,7 +42,7 @@ adapters:
+     login_modes: [gui]
+     inputs:
+       - {key: server,   label: 网关地址, type: url}
+-    env:
++    env: &atrust_env
+       USE_NOVNC: "1"
+       PASSWORD: "{vnc_password}"
+       EXIT: ""
+@@ -252,3 +252,16 @@ adapters:
+     dns_opts: [no-aaaa]   # 守护进程 DNS 代理丢 AAAA(见 custom 注释),2026-09-09 实测
+     shm_size_mb: 512
+ 
++
++  atrust_chromium:
++    <<: *atrust
++    label: aTrust (Chromium)
++    desc: Interactive web sign-in inside the VPN container
++    image: mvsplit/atrust-chromium:2.5.16.20
++    arch: [amd64]
++    env:
++      <<: *atrust_env
++      VNC_SIZE: "1440x900"
++      CHROMIUM: "1"
++      URLWIN: "1"
++      LOGIN_URL: "about:blank"
+diff --git a/app/config_apply.py b/app/config_apply.py
+index 1319d53..1959e50 100644
+--- a/app/config_apply.py
++++ b/app/config_apply.py
+@@ -56,7 +56,9 @@ def matches(config, ticket, proxies, rules, general):
+     marks = {name for name in entries if name.startswith(PREFIX)}
+     if actual != expected or marks != {marker(ticket)}: return False
+     if entries[marker(ticket)].get("type") != "Direct": return False
+-    if any(entries[name].get("type") != "Socks5" for name in expected): return False
++    for node in config["proxies"]:
++        expected_type = "Http" if node["type"] == "http" else "Socks5"
++        if entries[node["name"]].get("type") != expected_type: return False
+     if general.get("mode") != config.get("mode", "rule"): return False
+     live_rules = rules.get("rules")
+     if not isinstance(live_rules, list) or len(live_rules) != len(config["rules"]): return False
+diff --git a/app/hagb_dns_recover.sh b/app/hagb_dns_recover.sh
+index fa0c2eb..15ff4d7 100644
+--- a/app/hagb_dns_recover.sh
++++ b/app/hagb_dns_recover.sh
+@@ -8,9 +8,8 @@ scheme=$3
+ tun=$4
+ case "$host" in ''|*[!a-zA-Z0-9.-]*) exit 2;; esac
+ case "$port" in ''|*[!0-9]*) exit 2;; esac
+-case "$scheme" in http|https) ;; *) exit 2;; esac
++case "$scheme" in http|https) command -v curl >/dev/null;; ssh|tls) ;; *) exit 2;; esac
+ case "$tun" in tun0|utun7) ;; *) exit 2;; esac
+-command -v curl >/dev/null
+ command -v flock >/dev/null
+ test -s /run/danted.conf
+ exec 9>/run/vpnmgr-dns-recovery.lock
+@@ -18,7 +17,11 @@ flock -n 9 || exit 0
+ 
+ # 地址只用于排除尚未登录的占位接口,不作为登录成功或重登判据。
+ ip -4 -o addr show dev "$tun" 2>/dev/null | awk '$4 !~ /^10\.0\.0\.1\// {ok=1} END {exit !ok}' || exit 0
+-resolved=$(timeout 3 getent ahostsv4 "$host" | awk 'NR==1{print $1}')
++case "$scheme" in
++    ssh) resolved=$(timeout 3 getent -s dns ahostsv4 "$host" | awk 'NR==1{print $1}');;
++    tls) resolved=$host;;
++    *) resolved=$(timeout 3 getent ahostsv4 "$host" | awk 'NR==1{print $1}');;
++esac
+ test -n "$resolved" || exit 0
+ generation=$(awk '{print $22}' /proc/1/stat)
+ now=$(date +%s)
+@@ -32,7 +35,21 @@ if test "$last_generation" = "$generation" && test "$((now-last_time))" -lt 20;
+ fi
+ 
+ listening() { ss -H -ltn 'sport = :1080' | grep -q .; }
+-if listening; then
++if test "$scheme" = ssh || test "$scheme" = tls; then
++    ip -4 route get "$resolved" | grep -q " dev $tun " || exit 0
++    if test "$scheme" = ssh; then
++        # Only cache an address that actually speaks SSH over the current tunnel.
++        banner=$(timeout 4 bash -c 'head -c 4 <"/dev/tcp/$1/$2"' _ "$resolved" "$port")
++        test "$banner" = SSH- || exit 0
++        awk '$NF != "#vpnmgr-ssh"' /etc/hosts >/run/vpnmgr-hosts
++        printf '%s %s #vpnmgr-ssh\n' "$resolved" "$host" >>/run/vpnmgr-hosts
++        cat /run/vpnmgr-hosts >/etc/hosts
++    else
++        src=$(ip -4 -o addr show dev "$tun" | awk 'NR==1{split($4,a,"/");print a[1]}')
++        curl -ksS --interface "$src" -o /dev/null --max-time 5 "https://$host:$port/" || exit 0
++    fi
++    sed -i -e "/^external: /d" -e '/^external.rotation:/d' -e "/^internal: 0.0.0.0/a external: $tun" /run/danted.conf
++elif listening; then
+     # 对照同一代理:域名失败,绕过 Dante DNS 的字面 IP 成功,才允许清缓存。
+     # 仅测根路径建立 HTTP 通路;真实 probe_url 的成功仍由调用者重试确认。
+     url="$scheme://$host:$port/"
+diff --git a/app/main.py b/app/main.py
+index 97d8b70..288d0f9 100644
+--- a/app/main.py
++++ b/app/main.py
+@@ -17,13 +17,15 @@ import yaml
+ import docker
+ 
+ from fastapi import FastAPI, Request, UploadFile, File, Body, HTTPException
+-from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
++from fastapi.responses import RedirectResponse, HTMLResponse, JSONResponse, PlainTextResponse
+ from fastapi.staticfiles import StaticFiles
+ from starlette.concurrency import run_in_threadpool
+ 
+ import store
+ import manager
+ import channel_state
++import auto_routes
++import domain_policy
+ import replacement
+ import replacement_store
+ import stop_intents
+@@ -42,9 +44,17 @@ async def lifespan(app):
+     channel_state.startup()
+     await asyncio.to_thread(stop_intents.recover_all)
+     await asyncio.to_thread(replacement.recover_all)
++    if auto_routes.ENABLED:
++        server = await asyncio.start_server(domain_policy.handle, "0.0.0.0", 8181)
++        watcher = asyncio.create_task(auto_routes.watch())
+     try:
+         yield
+     finally:
++        if auto_routes.ENABLED:
++            server.close()
++            await server.wait_closed()
++            watcher.cancel()
++            await asyncio.gather(watcher, return_exceptions=True)
+         await asyncio.to_thread(channel_state.shutdown)
+ 
+ 
+@@ -87,6 +97,24 @@ def index():
+         return f.read()
+ 
+ 
++@app.get("/local/univpn")
++def univpn_desktop(req: Request):
++    if req.url.hostname != "127.0.0.1":
++        raise HTTPException(403)
++    try:
++        container = manager.dc.containers.get("mvsplit-univpn-1")
++    except docker.errors.NotFound:
++        raise HTTPException(404, "UniVPN is not deployed")
++    ports = container.ports.get("6901/tcp")
++    if not ports:
++        raise HTTPException(503, "UniVPN is waiting for its parent")
++    port = int(ports[0]["HostPort"])
++    env = dict(item.split("=", 1) for item in container.attrs["Config"]["Env"])
++    url = (f"http://127.0.0.1:{port}/vnc.html"
++           f"#autoconnect=true&resize=scale&password={env['VNC_PW']}")
++    return RedirectResponse(url, headers={"Cache-Control": "no-store"})
++
++
+ @app.get("/api/vpn-types")
+ def vpn_types():
+     return registry.list_adapters()
+@@ -260,7 +288,7 @@ def login(cid):
+     manager.ensure_novnc_bridge(cid)   # arm64 镜像 websockify 自愈,否则 noVNC 连不上
+     # path 必须带尾斜杠:镜像内 tinyproxy 把 /websockify 301 重定向到 /websockify/,
+     # 而 WebSocket 握手不跟随 301 → 不加斜杠会「无法连接到服务器」。
+-    resize = "scale" if ch["vpn_type"] == "atrust" else "remote"
++    resize = "scale" if ch["vpn_type"] in ("atrust", "atrust_chromium") else "remote"
+     url = (f"http://127.0.0.1:{port}/vnc.html"
+            f"?path=websockify/&autoconnect=true&resize={resize}&password={ch['vnc_password']}")
+     return {"url": url}
+@@ -827,6 +855,20 @@ def api_proxies():
+     return {"proxies": manager.proxies()}
+ 
+ 
++@app.get("/clash/auto.yaml", response_class=PlainTextResponse)
++def auto_provider():
++    if not auto_routes.updated:
++        raise HTTPException(503, "Waiting for tunnel routes")
++    return auto_routes.payload()
++
++
++@app.get("/api/auto-routes")
++def auto_status():
++    return {"updated": auto_routes.updated, "channels": {
++        v["name"]: {"online": v["online"], "networks": len(v["networks"])}
++        for v in auto_routes.current.values()}}
++
++
+ @app.get("/clash/vpn-rules.yaml", response_class=PlainTextResponse)
+ def clash_provider():
+     # 命门:provider 的 IP-CIDR 不带 no-resolve(外层 Clash 的 RULE-SET,...,no-resolve 集合级统一施加)。
+diff --git a/app/manager.py b/app/manager.py
+index 6c4d4a8..a9adf05 100644
+--- a/app/manager.py
++++ b/app/manager.py
+@@ -3,6 +3,8 @@ import os
+ import copy
+ import io
+ import socket
++import socks
++import ssl
+ import tarfile
+ import tempfile
+ import threading
+@@ -24,6 +26,7 @@ import registry
+ import adapters
+ import replacement_store
+ import config_apply
++import auto_routes
+ import replacement_docker
+ from ruleutil import normalize_stored_rule
+ 
+@@ -267,11 +270,12 @@ def _recover_hagb_dns(ch):
+             return False
+         url = urlsplit(ch.get("probe_url", ""))
+         host = url.hostname
+-        if not host or url.scheme not in ("http", "https"):
++        if not host or url.scheme not in ("http", "https", "ssh", "tls"):
+             return False
+         try:
+             ipaddress.ip_address(host)
+-            return False
++            if url.scheme != "tls":
++                return False
+         except ValueError:
+             pass
+         port = url.port or (443 if url.scheme == "https" else 80)
+@@ -283,11 +287,21 @@ def _recover_hagb_dns(ch):
+         return False
+ 
+ 
++_CAMPUS_DNS = Path(__file__).with_name("campus_dns.sh").read_text()
++
++
+ def probe(ch):
+-    first = _probe_once(ch)
+-    if not first[0] and _recover_hagb_dns(ch):
+-        return _probe_once(ch)  # 恢复动作本身不算登录成功。
+-    return first
++    result = _probe_once(ch)
++    if not result[0] and _recover_hagb_dns(ch):
++        result = _probe_once(ch)
++    if result[0] and ch.get("vpn_type") == "atrust_chromium":
++        domains = [r["pattern"] for r in store.list_rules(ch["id"])
++                   if r["enabled"] and r["kind"] == "domain"
++                   and normalize_stored_rule("domain", r["pattern"])]
++        dc.containers.get(ch["container_id"]).exec_run(
++            ["timeout", "10", "bash", "-c", _CAMPUS_DNS, "campus-dns", *domains],
++            user="root")
++    return result
+ 
+ 
+ def _probe_once(ch):
+@@ -298,6 +312,23 @@ def _probe_once(ch):
+     try:
+         t0 = time.monotonic()
+         # verify=False:连通性探活,内网目标多为自签证书,不应因证书校验失败误判为不通。
++        target = urlsplit(ch["probe_url"])
++        if target.scheme in ("ssh", "tls"):
++            with socks.create_connection(
++                (target.hostname, target.port), timeout=6, proxy_type=socks.SOCKS5,
++                proxy_addr=f"vpn-{ch['id']}", proxy_port=1080, proxy_rdns=True
++            ) as conn:
++                if target.scheme == "ssh":
++                    if conn.makefile("rb").read(4) != b"SSH-":
++                        return False, None
++                else:
++                    # Reachability only, no credentials or application data.
++                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
++                    ctx.check_hostname = False
++                    ctx.verify_mode = ssl.CERT_NONE
++                    with ctx.wrap_socket(conn, server_hostname=target.hostname):
++                        pass
++                return True, int((time.monotonic() - t0) * 1000)
+         r = requests.get(ch["probe_url"], proxies={"http": px, "https": px},
+                          timeout=6, verify=False)
+         ms = int((time.monotonic() - t0) * 1000)
+@@ -352,6 +383,12 @@ def build_mihomo_config(base, chs, rules):
+          "server": f"vpn-{c['id']}", "port": 1080, "udp": True}
+         for c in chs
+     ]
++    if auto_routes.ENABLED:
++        base["proxies"].extend([
++            *([{"name": "ch-univpn", "type": "socks5", "server": "univpn", "port": 1080}] if auto_routes.NESTED else []),
++            {"name": "ch-domain-policy", "type": "http", "server": "app", "port": 8181},
++        ])
++        rules = rules + auto_routes.additions(auto_routes.current)
+     base["proxy-groups"] = []
+     # enabled 规则拆两桶:domain 桶按标签数降序、同级保持输入序(ORDER BY id),整体在前;ip 桶按 CIDR
+     # 前缀长度全局降序、同长度稳定保序(sorted 稳定)。输出:domain 全部→ip 全部→MATCH 恒最后。
+@@ -371,9 +408,15 @@ def build_mihomo_config(base, chs, rules):
+     domains = sorted(domains, key=lambda r: len(r["pattern"].split(".")), reverse=True)
+     ips = sorted(ips, key=lambda r: _cidr_prefix_len(r["pattern"]), reverse=True)
+     out = [f"DOMAIN-SUFFIX,{r['pattern']},ch-{r['channel_id']}" for r in domains]
+-    out += [f"IP-CIDR,{r['pattern']},ch-{r['channel_id']},no-resolve" for r in ips]
++    seen = set()
++    for r in ips:
++        if r["pattern"] in seen:
++            continue
++        seen.add(r["pattern"])
++        target = "ch-" + r["channel_id"] if r["channel_id"] else "REJECT"
++        out.append(f"IP-CIDR,{r['pattern']},{target},no-resolve")
+     out.append("IP-CIDR,198.18.0.0/15,REJECT,no-resolve")
+-    out.append("MATCH,DIRECT")
++    out.append("MATCH,REJECT")
+     base["rules"] = out
+     return base
+ 
+diff --git a/app/requirements.in b/app/requirements.in
+index fd68706..4019f78 100644
+--- a/app/requirements.in
++++ b/app/requirements.in
+@@ -1,6 +1,7 @@
+ # Direct production dependencies. Regenerate requirements.txt with hashes; see docs/development.md.
+ fastapi==0.115.14
+ uvicorn[standard]==0.30.6
++h11==0.16.0
+ python-multipart==0.0.20
+ docker==7.1.0
+ requests==2.32.5
+diff --git a/app/static/index.html b/app/static/index.html
+index 996cb29..7c288e3 100644
+--- a/app/static/index.html
++++ b/app/static/index.html
+@@ -24,9 +24,20 @@
+       </header>
+ 
+       <div class="content stack-6">
++        <section class="card" id="auto-policy">
++          <div class="card-head">
++            <h3>自动分流</h3>
++            <span class="muted t-sm" id="policy-sync">正在读取路由</span>
++          </div>
++          <div class="card-body row-between" id="policy-status"></div>
++          <div class="card-foot t-sm muted">
++            <span class="grow">按隧道同步 IP 路由，按 aTrust 解析结果分流机构域名。下方固定规则优先。</span>
++            <a class="btn btn-sm btn-secondary" href="/clash/auto.yaml" target="_blank" rel="noopener">查看规则集</a>
++          </div>
++        </section>
+         <div class="grid-4" id="stats" data-od-id="overview">
+           <div class="stat-tile">
+-            <div class="stat-label">通道</div>
++            <div class="stat-label">aTrust 通道</div>
+             <div class="stat-num" id="s-total">—</div>
+           </div>
+           <div class="stat-tile ok">
+@@ -38,7 +49,7 @@
+             <div class="stat-num" id="s-wait">—</div>
+           </div>
+           <div class="stat-tile">
+-            <div class="stat-label">分流规则</div>
++            <div class="stat-label">固定规则</div>
+             <div class="stat-num" id="s-dom">—</div>
+           </div>
+         </div>
+@@ -50,6 +61,7 @@
+     </div>
+   </div>
+ 
++  <script type="module" src="js/auto-policy.js"></script>
+   <script type="module" src="js/pages/index.js"></script>
+ </body>
+ </html>
+diff --git a/app/static/routing-table.html b/app/static/routing-table.html
+index 62ed672..01312e4 100644
+--- a/app/static/routing-table.html
++++ b/app/static/routing-table.html
+@@ -97,6 +97,17 @@
+       </header>
+ 
+       <div class="content stack-6">
++        <section class="card" id="auto-policy">
++          <div class="card-head">
++            <h3>自动分流</h3>
++            <span class="muted t-sm" id="policy-sync">正在读取路由</span>
++          </div>
++          <div class="card-body row-between" id="policy-status"></div>
++          <div class="card-foot t-sm muted">
++            <span class="grow">按隧道同步 IP 路由，按 aTrust 解析结果分流机构域名。下方固定规则优先。</span>
++            <a class="btn btn-sm btn-secondary" href="/clash/auto.yaml" target="_blank" rel="noopener">查看规则集</a>
++          </div>
++        </section>
+         <div class="banner" id="config-application" style="display:none;" role="status">
+           <div style="flex:1;min-width:0;">
+             <div class="bt" id="config-application-title"></div>
+@@ -174,6 +185,7 @@
+     </div>
+   </div>
+ 
++  <script type="module" src="js/auto-policy.js"></script>
+   <script type="module" src="js/pages/routing-table.js"></script>
+ </body>
+ </html>
+diff --git a/mihomo/config.template.yaml b/mihomo/config.template.yaml
+index 583b094..ef2a3f6 100644
+--- a/mihomo/config.template.yaml
++++ b/mihomo/config.template.yaml
+@@ -31,4 +31,4 @@ sniffer:
+ proxies: []
+ proxy-groups: []
+ rules:
+-  - MATCH,DIRECT
++  - MATCH,REJECT
+diff --git a/tests/fixtures/golden_rules.json b/tests/fixtures/golden_rules.json
+index 9511742..ef7624e 100644
+--- a/tests/fixtures/golden_rules.json
++++ b/tests/fixtures/golden_rules.json
+@@ -25,7 +25,7 @@
+     "IP-CIDR,10.0.0.0/8,ch-{ch0},no-resolve",
+     "IP-CIDR,fd00::/8,ch-{ch1},no-resolve",
+     "IP-CIDR,198.18.0.0/15,REJECT,no-resolve",
+-    "MATCH,DIRECT"
++    "MATCH,REJECT"
+   ],
+   "expected_provider_payload": [
+     "IP-CIDR,10.20.30.0/24",
+@@ -40,7 +40,7 @@
+   "invariants": [
+     "命门#2:mihomo 配置内 IP-CIDR 带 no-resolve、DOMAIN-SUFFIX 不带(有意不对称,勿修平)",
+     "第三处有意不对称:provider payload 的 IP-CIDR 不带 no-resolve(由外层 Clash 的 RULE-SET,vpn-rules,vpn-router,no-resolve 在集合级统一施加)",
+-    "mihomo rules:domain 桶按标签数降序、同级保持插入序(ORDER BY id),整体在前;ip 桶全局按 CIDR 前缀长度降序(/128→/32→/24→/8),同长度稳定保序、v4/v6 不分家同一维度;MATCH,DIRECT 恒为最后一行",
++    "mihomo rules:domain 桶按标签数降序、同级保持插入序(ORDER BY id),整体在前;ip 桶全局按 CIDR 前缀长度降序(/128→/32→/24→/8),同长度稳定保序、v4/v6 不分家同一维度;MATCH,REJECT 恒为最后一行",
+     "provider payload:保持 ORDER BY id 插入序、domain/ip 交错原样,不做前缀排序(全部指向同一 vpn-router,首命中歧义无害)",
+     "disabled 规则绝不出现在任何输出面",
+     "前缀长度解析失败(裸 IP/畸形串)按 128(最具体)兜底——正常入库路径已保证补 /32、/128,兜底只护非常规路径"
+diff --git a/tests/test_manager.py b/tests/test_manager.py
+index 7fa3992..fe7a022 100644
+--- a/tests/test_manager.py
++++ b/tests/test_manager.py
+@@ -18,5 +18,5 @@ def test_rebuild_emits_domain_and_ip_rules(make_channel, monkeypatch, mihomo_con
+     assert "IP-CIDR,10.20.0.0/16,ch-c1,no-resolve" in cfg["rules"]
+-    assert cfg["rules"][-1] == "MATCH,DIRECT"
++    assert cfg["rules"][-1] == "MATCH,REJECT"
+ 
+ 
+ def test_rebuild_skips_disabled(make_channel, monkeypatch, mihomo_controller):
+diff --git a/tests/test_validation.py b/tests/test_validation.py
+index 35979f4..fafb59f 100644
+--- a/tests/test_validation.py
++++ b/tests/test_validation.py
+@@ -102,7 +102,7 @@ def test_dirty_rule_rebuild_skipped(make_channel, monkeypatch, mihomo_controller
+     with open(os.environ["MIHOMO_CONFIG_PATH"]) as f:
+         cfg = yaml.safe_load(f)
+     assert not any("victim.example" in ln for ln in cfg["rules"])
+-    assert cfg["rules"] == ["MATCH,DIRECT"]     # 唯一(脏)规则被跳过 → 只剩兜底
++    assert cfg["rules"] == ["IP-CIDR,198.18.0.0/15,REJECT,no-resolve", "MATCH,REJECT"]     # 唯一(脏)规则被跳过 → 只剩兜底
+ 
+ 
+ def test_dirty_rule_provider_skipped(make_channel, client):

@@ -1,0 +1,52 @@
+"""Seed a dedicated UniVPN volume. The client owns credentials and TLS decisions."""
+import configparser
+import json
+import os
+from pathlib import Path
+import pwd
+
+HOME = Path("/home/vpnuser/UniVPN")
+APP = Path("/usr/local/UniVPN")
+
+
+def configure(home, template, parent, settings):
+    if not parent:
+        raise ValueError("Start the parent channel first")
+    (home / "config").mkdir(parents=True, exist_ok=True)
+    ini = configparser.ConfigParser(interpolation=None)
+    ini.optionxform = str
+    path = home / "sysconfig.ini"
+    with (path if path.exists() else template).open(encoding="utf-8-sig") as source:
+        ini.read_file(source)
+    ini["ADVANCED"].update(ClientLastAccessSession="nested.ini", ClientServerCheck="1")
+    ini["PROXY"].update(ProxyType="3", ProxyAddr=parent, ProxyPort="8888")
+    if "Session0" not in ini:
+        ini["Session0"] = dict(ConnectType="1", ProfileName="nested.ini", AuthType="0",
+                               RemPwd="0", AutoLogin="0", ProfileUser="", ProfileInfo="")
+    address = f"{settings['gateway']}:{settings['port']}"
+    if ini["Session0"].get("LastLoginAddr", address) not in ("", address):
+        raise ValueError("The saved account belongs to another gateway. Use a clean volume.")
+    ini["Session0"]["LastLoginAddr"] = address
+    profile = home / "config/nested.ini"
+    config = configparser.ConfigParser(interpolation=None)
+    config.optionxform = str
+    config.read(profile, encoding="utf-8-sig")
+    if "GLOBAL" not in config:
+        config["GLOBAL"] = dict(iConnectionType="1", TunnelMode="2", iroutecoverEnable="1",
+                                DefaultGateway="-1", icertificateEnable="0", igmalgorithmEnable="0")
+    config["GLOBAL"].update(GatewayAddress=settings["gateway"], GatewayPort=str(settings["port"]))
+    for file, data in [(profile, config), (path, ini)]:
+        with file.open("w", encoding="utf-8") as out:
+            data.write(out)
+        file.chmod(0o600)
+
+
+if __name__ == "__main__":
+    cfg = json.loads(Path("/local/settings.json").read_text())
+    os.umask(0o077)
+    configure(HOME, APP / "sysconfig.ini", os.environ["PARENT_HOST"], cfg["nested"])
+    account = pwd.getpwnam("vpnuser")
+    for path in (HOME, HOME / "config", HOME / "sysconfig.ini", HOME / "config/nested.ini"):
+        os.chown(path, account.pw_uid, account.pw_gid)
+    os.umask(0o022)
+    os.execl("/usr/bin/supervisord", "supervisord", "-c", "/etc/supervisor/supervisord.conf")

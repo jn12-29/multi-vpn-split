@@ -1,0 +1,15 @@
+const assert = require("node:assert/strict");
+const vm = require("node:vm");
+const {execFileSync} = require("node:child_process");
+const script = execFileSync("python3", ["split.py", "clash", "--config", "settings.example.toml"], {encoding: "utf8"});
+const main = vm.runInNewContext(script + "\nmain");
+const config = {rules: ["MATCH,DIRECT"], proxies: [{name: "existing"}]};
+main(main(config));
+assert.equal(config.rules.length, 3);
+assert.equal(config.rules.at(-1), "MATCH,DIRECT");
+assert.equal(config.proxies.length, 2);
+assert.equal(config.proxies[0].name, "existing");
+assert.equal(config.listeners[0].listen, "127.0.0.1");
+assert.ok(config.rules[0].includes("IN-PORT,22812"));
+assert.ok(config.rules[0].includes("DOMAIN,vpn.campus.example"));
+assert.equal(config["rule-providers"]["mvsplit-auto"].url, "http://127.0.0.1:22810/clash/auto.yaml");

@@ -1,0 +1,53 @@
+diff --git a/Dockerfile b/Dockerfile
+index 6613fe2..50c6303 100644
+--- a/Dockerfile
++++ b/Dockerfile
+@@ -18,7 +18,7 @@ RUN . /tmp/build-scripts/config-apt.sh && \
+     apt-get install -y --no-install-recommends --no-install-suggests \
+         libx11-xcb1 libnss3 libasound2 iptables xclip libxtst6 \
+         dante-server tigervnc-standalone-server tigervnc-tools psmisc flwm x11-utils \
+-        busybox libssl-dev iproute2 tinyproxy-bin libxss1 ca-certificates \
++        busybox libssl-dev iproute2 tinyproxy-bin libxss1 ca-certificates curl \
+         fonts-wqy-microhei socat wget $qemu_pkgs $extra_pkgs && \
+     if [ -n "$CHROMIUM" ]; then \
+         apt-get install -y --no-install-recommends --no-install-suggests chromium; \
+diff --git a/build-scripts/config-apt.sh b/build-scripts/config-apt.sh
+index 0b1cc5f..cab872d 100755
+--- a/build-scripts/config-apt.sh
++++ b/build-scripts/config-apt.sh
+@@ -16,6 +16,6 @@ echo "deb $MIRROR_URL trixie main
+ deb $MIRROR_URL $VERSION_CODENAME main
+ deb http://deb.debian.org/debian-security $VERSION_CODENAME-security main
+ deb $MIRROR_URL bullseye main
+-deb http://deb.debian.org/debian-security bullseye-security main
++deb http://archive.debian.org/debian-security bullseye-security main
+ " > /etc/apt/sources.list &&
+ rm -rf /etc/apt/sources.list.d
+diff --git a/docker-root/usr/bin/xdg-open b/docker-root/usr/bin/xdg-open
+index 76627a1..63c9758 100755
+--- a/docker-root/usr/bin/xdg-open
++++ b/docker-root/usr/bin/xdg-open
+@@ -1,4 +1,6 @@
+ #!/bin/bash
+-printf '%s\n' "$*" >> /root/open-urls
++if [[ -n "$CHROMIUM" && "$1" == https://* ]]; then
++    exec chromium --no-sandbox --no-first-run --no-default-browser-check "$1"
++fi
+ ([ -n "$URLWIN" ] && xmessage -buttons Copy:0,Close:1 "$*" && ( printf %s "$*" | xclip -i -selection clipboard )
+ )&
+diff --git a/docker-root/usr/local/bin/start.sh b/docker-root/usr/local/bin/start.sh
+index 9eaefe2..14223f8 100755
+--- a/docker-root/usr/local/bin/start.sh
++++ b/docker-root/usr/local/bin/start.sh
+@@ -212,8 +212,9 @@ fi
+ 
+ # 环境变量 CHROMIUM 不为空时，删除可能存在的锁，并启动 chromium
+ if [ -n "$CHROMIUM" ]; then
+-    rm -rf /root/.config/chromium/
+-    bash -c "chromium --no-sandbox" &
++    # The persistent volume belongs to one client. Wait for its X display.
++    for i in {1..60}; do xdpyinfo >/dev/null 2>&1 && break; sleep 0.5; done
++    chromium --no-sandbox --no-first-run --disable-default-apps --no-default-browser-check "${LOGIN_URL:-about:blank}" &
+     disown
+ fi
+ 

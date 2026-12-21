@@ -1,0 +1,22 @@
+name: Tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  integration:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - uses: astral-sh/setup-uv@v6
+      - run: python3 split.py test
+      - run: node tests/clash.cjs
+      - run: docker compose --profile nested config -q
+        env:
+          UI_PORT: "22810"
+          PROXY_PORT: "22811"
+          DESKTOP_PORT: "22813"
+          CONTROLLER_SECRET: example
+          VNC_PASSWORD: example

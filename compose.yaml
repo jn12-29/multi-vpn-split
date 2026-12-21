@@ -1,0 +1,60 @@
+name: mvsplit
+networks:
+  vpn:
+    name: mvsplit_private
+volumes:
+  data:
+  inner:
+services:
+  mihomo:
+    image: metacubex/mihomo:v1.19.27@sha256:23e7666401c91e2e293e01fb2f842b0a75530821c29b8ff2ed79409cd51fc74f
+    command: -d /cfg
+    volumes:
+      - ./mihomo:/cfg
+    ports:
+      - "127.0.0.1:${PROXY_PORT}:7899"
+    networks: [vpn]
+    restart: unless-stopped
+  app:
+    image: mvsplit/gateway:local
+    depends_on: [mihomo]
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./mihomo:/cfg
+      - ./local:/local:ro
+      - data:/data
+    environment:
+      AUTO_ROUTES: "1"
+      VPN_NET: mvsplit_private
+      DATA_DIR: /data
+      MIHOMO_CTRL_URL: http://mihomo:9090
+      MIHOMO_SECRET: ${CONTROLLER_SECRET}
+      MIHOMO_CONFIG_PATH: /cfg/config.yaml
+      MIHOMO_HOST_PORT: ${PROXY_PORT}
+      UI_PORT: ${UI_PORT}
+    ports:
+      - "127.0.0.1:${UI_PORT}:8000"
+    networks: [vpn]
+    restart: unless-stopped
+  univpn:
+    profiles: [nested]
+    image: ${INNER_IMAGE:-local/univpn:disabled}
+    command: ["python3", "/opt/init_nested.py"]
+    restart: "no"
+    networks:
+      vpn:
+        aliases: [vpn-univpn]
+    cap_add: [NET_ADMIN]
+    devices: ["/dev/net/tun:/dev/net/tun"]
+    shm_size: 1g
+    environment:
+      VNC_PW: ${VNC_PASSWORD}
+      AUTO_RECONNECT: "false"
+      PARENT_HOST: ${PARENT_HOST:-}
+      DANTE_INTERFACE: ${INNER_INTERFACE:-cnem_vnic}
+    ports:
+      - "127.0.0.1:${DESKTOP_PORT}:6901"
+    volumes:
+      - ./local:/local:ro
+      - ./init_nested.py:/opt/init_nested.py:ro
+      - inner:/home/vpnuser/UniVPN

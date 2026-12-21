@@ -1,0 +1,30 @@
+# Copy to settings.toml and replace all example hosts. Never put passwords here.
+[local]
+ui_port = 22810
+proxy_port = 22811
+return_port = 22812
+desktop_port = 22813
+# Add physical LANs here if WSL is in NAT mode.
+exclude = []
+
+[[channels]]
+name = "Campus"
+server = "https://vpn.campus.example/"
+suffix = "campus.example"
+probe = "tls://portal.campus.example:443"
+chromium = true
+
+[[channels]]
+name = "Research"
+server = "https://vpn.research.example:1443/"
+suffix = "research.example"
+probe = "ssh://jump.research.example:22"
+
+# Optional. Supply a locally built compatible Linux GUI image.
+# [nested]
+# parent = "Campus"
+# image = "local/univpn:10781.21.0.0831"
+# gateway = "192.0.2.15"
+# port = 9443
+# interface = "cnem_vnic"
+# probe = "ssh://192.0.2.48:22"
