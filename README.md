@@ -77,9 +77,9 @@ python3 split.py up
 
 ## 日常使用和回退
 
-### Windows 连接面板
+### <img src="assets/vpn-hub.png" width="24" alt=""> VPN Hub 桌面面板
 
-用带 Tk 的 Windows Python 3.11+ 打开 `connect.pyw`。可以把下面的命令设为桌面快捷方式的目标，路径换成本机路径。
+用带 Tk 的 Windows Python 3.11+ 打开 `connect.pyw`。可以把下面的命令设为桌面快捷方式的目标，路径换成本机路径。将快捷方式命名为 `VPN Hub`，在「属性 → 更改图标」中选择仓库里的 [assets/vpn-hub.ico](assets/vpn-hub.ico)。
 
 ```text
 "C:\path\to\pythonw.exe" "D:\path\to\connect.pyw"

@@ -1,4 +1,5 @@
-"""Windows control panel for the WSL gateway."""
+"""VPN Hub, the Windows control panel for Multi VPN Split."""
+import ctypes
 import json
 import os
 from pathlib import Path
@@ -12,6 +13,8 @@ import webbrowser
 
 from split import Gateway, ROOT
 
+APP_NAME = "VPN Hub"
+ASSETS = ROOT / "assets"
 BG, CARD, BORDER = "#f2f5fa", "#ffffff", "#dbe3ee"
 INK, MUTED, BLUE, GREEN, RED = "#142944", "#536983", "#185bd1", "#087354", "#af3425"
 FONT = "Microsoft YaHei UI"
@@ -61,7 +64,8 @@ class Panel:
         self.background = background
         if background:
             root.withdraw()
-        root.title("连接内网")
+        root.title(APP_NAME)
+        root.iconbitmap(str(ASSETS / "vpn-hub.ico"))
         root.configure(bg=BG, padx=22, pady=16)
         root.resizable(True, False)
         self.events = queue.Queue()
@@ -72,7 +76,9 @@ class Panel:
         self.gateway = None
         top = tk.Frame(root, bg=BG)
         top.pack(fill="x")
-        label(top, "连接内网", size=17, bold=True).pack(side="left")
+        self.logo = tk.PhotoImage(file=ASSETS / "vpn-hub.png")
+        tk.Label(top, image=self.logo, bg=BG, bd=0).pack(side="left", padx=(0, 9))
+        label(top, APP_NAME, size=17, bold=True).pack(side="left")
         self.start = button(top, "全部启动", lambda: self.run("up"), primary=True)
         self.start.pack(side="right")
         self.start.config(state="disabled")
@@ -306,6 +312,7 @@ class Panel:
 
 
 if __name__ == "__main__":
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("MultiVpnSplit.VpnHub")
     window = tk.Tk()
     Panel(window, "--background" in sys.argv)
     window.mainloop()

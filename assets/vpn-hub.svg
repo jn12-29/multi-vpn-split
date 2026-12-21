@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <title>VPN Hub</title>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2=".85" y2="1">
+      <stop stop-color="#239cff"/>
+      <stop offset=".5" stop-color="#1859e2"/>
+      <stop offset="1" stop-color="#112e9b"/>
+    </linearGradient>
+    <linearGradient id="link" x1="0" y1="1" x2="0" y2="0">
+      <stop offset=".34" stop-color="#fff"/>
+      <stop offset=".7" stop-color="#52f5dd"/>
+    </linearGradient>
+    <clipPath id="shape">
+      <rect x="3" y="3" width="122" height="122" rx="31"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#shape)">
+    <rect width="128" height="128" fill="url(#tile)"/>
+    <path d="M0 128V96Q74 102 128 12V128Z" fill="#041977" opacity=".18"/>
+    <path d="M0 0H128Q82 4 48 47T0 90Z" fill="#fff" opacity=".08"/>
+  </g>
+  <path d="M64 90 34 39" stroke="white" stroke-width="13"/>
+  <path d="M64 90 94 39" stroke="url(#link)" stroke-width="13"/>
+  <circle cx="34" cy="39" r="15" fill="white"/>
+  <circle cx="94" cy="39" r="15" fill="#52f5dd"/>
+  <circle cx="64" cy="90" r="18" fill="white"/>
+  <circle cx="34" cy="39" r="6" fill="#1563e0"/>
+  <circle cx="94" cy="39" r="6" fill="#1141b5"/>
+  <circle cx="64" cy="90" r="8" fill="#1239ae"/>
+</svg>
