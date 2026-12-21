@@ -19,22 +19,38 @@ WSL = ["wsl.exe", "--cd", str(ROOT), "--exec", "python3", "-u"]
 
 class Shortcuts:
     def __init__(self, directories=None):
-        from win32com.client import Dispatch
+        from win32com.shell import shell, shellcon
 
-        self.shell = Dispatch("WScript.Shell")
-        self.paths = {
-            key: Path(directories[key] if directories else self.shell.SpecialFolders(key)) / "VPN Hub.lnk"
-            for key in FOLDERS
-        }
+        if directories is None:
+            ids = (shellcon.CSIDL_PROGRAMS, shellcon.CSIDL_DESKTOPDIRECTORY, shellcon.CSIDL_STARTUP)
+            directories = {key: shell.SHGetFolderPath(0, ident, None, 0) for key, ident in zip(FOLDERS, ids)}
+        self.paths = {key: Path(directories[key]) / "VPN Hub.lnk" for key in FOLDERS}
+
+    @staticmethod
+    def link(path=None):
+        import pythoncom
+        from win32com.shell import shell
+
+        obj = pythoncom.CoCreateInstance(shell.CLSID_ShellLink, None, pythoncom.CLSCTX_INPROC_SERVER,
+                                         shell.IID_IShellLinkW)
+        if path:
+            obj.QueryInterface(pythoncom.IID_IPersistFile).Load(str(path))
+        return obj
+
+    @staticmethod
+    def save(link, path):
+        import pythoncom
+
+        link.QueryInterface(pythoncom.IID_IPersistFile).Save(str(path), True)
 
     def inspect(self):
         result = set()
         for key, path in self.paths.items():
             if not path.exists():
                 continue
-            link = self.shell.CreateShortcut(str(path))
-            if (link.Description != "VPN Hub" or Path(link.TargetPath).name.lower() != "pythonw.exe"
-                    or not re.fullmatch(r'"[^"]+\\connect\.pyw"( --background)?', link.Arguments)):
+            link = self.link(path)
+            if (link.GetDescription() != "VPN Hub" or Path(link.GetPath(0)[0]).name.lower() != "pythonw.exe"
+                    or not re.fullmatch(r'"[^"]+\\connect\.pyw"( --background)?', link.GetArguments())):
                 raise ValueError(f"同名快捷方式不属于 VPN Hub，已保留 {path}")
             result.add(key)
         return result
@@ -46,14 +62,13 @@ class Shortcuts:
         for key in selected:
             path = self.paths[key]
             path.parent.mkdir(parents=True, exist_ok=True)
-            link = self.shell.CreateShortcut(str(path))
-            link.TargetPath = str(PYTHONW)
-            link.Arguments = f'"{ROOT / "connect.pyw"}"' + (" --background" if key == "Startup" else "")
-            link.WorkingDirectory = str(ROOT)
-            link.IconLocation = str(ROOT / "assets/vpn-hub.ico") + ",0"
-            link.Description = "VPN Hub"
-            link.WindowStyle = 1
-            link.Save()
+            link = self.link()
+            link.SetPath(str(PYTHONW))
+            link.SetArguments(f'"{ROOT / "connect.pyw"}"' + (" --background" if key == "Startup" else ""))
+            link.SetWorkingDirectory(str(ROOT))
+            link.SetIconLocation(str(ROOT / "assets/vpn-hub.ico"), 0)
+            link.SetDescription("VPN Hub")
+            self.save(link, path)
         for key in current - selected:
             self.paths[key].unlink()
 

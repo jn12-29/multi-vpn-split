@@ -94,11 +94,11 @@ class ShellTests(unittest.TestCase):
         self.links.apply(set(setup.FOLDERS))
         self.links.apply(set(setup.FOLDERS))
         for key, path in self.links.paths.items():
-            link = self.links.shell.CreateShortcut(str(path))
-            self.assertEqual("--background" in link.Arguments, key == "Startup")
-            self.assertEqual(Path(link.TargetPath), setup.PYTHONW)
-            self.assertEqual(Path(link.WorkingDirectory), setup.ROOT)
-            self.assertIn("vpn-hub.ico", link.IconLocation)
+            link = self.links.link(path)
+            self.assertEqual("--background" in link.GetArguments(), key == "Startup")
+            self.assertEqual(Path(link.GetPath(0)[0]), setup.PYTHONW)
+            self.assertEqual(Path(link.GetWorkingDirectory()), setup.ROOT)
+            self.assertIn("vpn-hub.ico", link.GetIconLocation()[0])
         self.links.apply({"Programs"})
         self.assertEqual(self.links.inspect(), {"Programs"})
         self.links.apply(set())
@@ -107,10 +107,10 @@ class ShellTests(unittest.TestCase):
     def test_foreign_link_is_preserved(self):
         path = self.links.paths["Desktop"]
         path.parent.mkdir(parents=True)
-        link = self.links.shell.CreateShortcut(str(path))
-        link.TargetPath = str(setup.PYTHONW)
-        link.Description = "Another application"
-        link.Save()
+        link = self.links.link()
+        link.SetPath(str(setup.PYTHONW))
+        link.SetDescription("Another application")
+        self.links.save(link, path)
         with self.assertRaises(ValueError):
             self.links.apply(set())
         self.assertTrue(path.is_file())
