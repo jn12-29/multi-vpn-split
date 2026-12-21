@@ -1,0 +1,48 @@
+# 架构与流量路径
+
+```mermaid
+flowchart LR
+    A[Windows / WSL 应用] --> C[Clash Verge]
+    C -->|原规则| O[直连或原代理]
+    C -->|机构域名与内网 IP| M[容器内 Mihomo]
+    M -->|域名| D[aTrust DNS 分类]
+    D -->|内网| V[对应 aTrust]
+    D -->|公网| R[回送端口] --> O
+    M -->|IP 最长前缀| V
+    M -->|下级网段| U[UniVPN]
+    U -. 网关经父通道连接 .-> V
+```
+
+## 两层 Mihomo
+
+Windows 脚本在原规则前加入两条规则。命中的本机或 TUN TCP 交给 `127.0.0.1:22811`。其他命中流量拒绝。回送端口、登录网关、Docker Desktop 后端以及 Tailscale 相关流量跳过这两条规则，继续使用原规则。脚本不更改原来的默认出口。
+
+容器内网关约每 20 秒更新一次快照。Windows 的 HTTP rule provider 配置为每 30 秒刷新。探测耗时和提供方缓存会增加延迟。
+
+- **域名**。对配置后缀内的目标，在对应容器内查询 aTrust 的 DNS，读取该次 A 记录响应的 `dt` 分类。隧道响应经该容器 SOCKS 连接，保留客户端自己的 fake IP 语义。明确的 `outer` 经 `host.docker.internal:22812` 返回原 Clash 规则。缺少可识别决策时终止连接。分类只看主机名，不解密业务 TLS。
+- **IP**。自动读取 VPN 网卡 IPv4 路由，扣除回环、WSL 已连接网络、Docker 网络、CGNAT、fake IP 池和显式排除网段。忽略默认路由。更长的前缀优先，同前缀优先 UniVPN，两个同级 aTrust 同时声明相同前缀时拒绝。固定规则在相同匹配精度下优先。
+- **断线**。保留已学习的 IP 路由和配置后缀。断线期间对应机构的公网子域也可能暂时不可用。首次同步前、尚未学习的 IP、域名后缀之外的站点、绕过代理和 TUN 的流量仍由宿主网络处理。此工具不能替代网络访问控制或完整的断网保护。
+
+## 进程与数据
+
+- Windows 端的 VPN Hub 和安装向导调用默认 WSL 中的 `split.py`。面板退出后，容器继续运行。
+- 每条 aTrust 使用独立容器。网关读取隧道状态并生成两层规则，UniVPN 通过指定父容器访问网关。管理容器执行[嵌套恢复](recovery.md)。
+- 仓库放置代码和公开示例。个人设置、运行目录和会话卷的位置见[配置说明](configuration.md)。容器权限与本机信任范围见[安全边界](../SECURITY.md)。
+
+## 开发与验证
+
+在 WSL 运行以下命令。
+
+```bash
+python3 split.py check --config settings.example.toml
+python3 split.py test
+node tests/clash.cjs
+```
+
+在 Windows PowerShell 运行安装器测试。测试用临时目录代替真实的开始菜单、桌面和启动目录。
+
+```powershell
+uv run --with tomlkit==0.15.3 --with pywin32==312 python -X utf8 -m unittest discover -s tests -p test_setup.py
+```
+
+测试需要 `uv`、Node.js 和 GitHub/PyPI 访问。覆盖两个补丁的应用、上游网关测试、路由冲突、断线、配置和脚本合并。CI 不连接真实 VPN。`sources.py` 记录上游版本，`patches/` 修改集成点，`overlay/` 提供分流模块和面板。请使用虚构域名和文档示例 IP 提交问题及测试用例。

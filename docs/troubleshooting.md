@@ -1,14 +1,17 @@
-# 分流与排障
+# 故障排查
 
-## 两层 Mihomo
+先在 Windows 项目目录的 PowerShell 运行 `.\install.cmd --doctor`，确认默认 WSL、Git、iproute2、Docker 和 Compose 状态。进入 WSL 后，在仓库目录运行 `python3 split.py check` 检查配置，运行 `python3 split.py status` 查看在线状态。安装未完成时可能还没有管理台。
 
-Windows 脚本在原规则前加入两条规则。命中的本机或 TUN TCP 交给 `127.0.0.1:22811`。其他命中流量拒绝。回送端口、登录网关、Docker Desktop 后端以及 Tailscale 相关流量跳过这两条规则，继续使用原规则。脚本不更改原来的默认出口。
+## 安装和启动
 
-容器内网关约每 20 秒更新一次快照。Windows 的 HTTP rule provider 配置为每 30 秒刷新。探测耗时和提供方缓存会增加延迟。
-
-- **域名**。对配置后缀内的目标，在对应容器内查询 aTrust 的 DNS，读取该次 A 记录响应的 `dt` 分类。隧道响应经该容器 SOCKS 连接，保留客户端自己的 fake IP 语义。明确的 `outer` 经 `host.docker.internal:22812` 返回原 Clash 规则。缺少可识别决策时终止连接。分类只看主机名，不解密业务 TLS。
-- **IP**。自动读取 VPN 网卡 IPv4 路由，扣除回环、WSL 已连接网络、Docker 网络、CGNAT、fake IP 池和显式排除网段。忽略默认路由。更长的前缀优先，同前缀优先 UniVPN，两个同级 aTrust 同时声明相同前缀时拒绝。固定规则在相同匹配精度下优先。
-- **断线**。保留已学习的 IP 路由和配置后缀。断线期间对应机构的公网子域也可能暂时不可用。首次同步前、尚未学习的 IP、域名后缀之外的站点、绕过代理和 TUN 的流量仍由宿主网络处理。此工具不能替代网络访问控制或完整的断网保护。
+| 现象 | 下一步 |
+| --- | --- |
+| 找不到 uv | 在 Windows 安装 uv，重新打开终端后执行 `uv --version`。仅在 WSL 安装 uv 无法启动 Windows 向导 |
+| WSL 找不到 Python 或 Docker | 用 PowerShell 执行 `wsl -l -v`，核对默认发行版和版本。在该发行版运行 `python3 --version`、`docker info` 和 `docker compose version` |
+| 镜像构建失败 | 从日志首个失败步骤区分 Git、镜像仓库与安装包下载。先恢复访问，再重试。UniVPN 还要核对 GUI Dockerfile 和构建目录 |
+| 快捷方式失效 | 把仓库放在固定目录，然后从该目录运行 `.\install.cmd --shortcuts`。如有同名的其他程序快捷方式，请先自行改名 |
+| UniVPN 在等待 | 按 [状态表](recovery.md) 区分父通道离线、内层网关不可达、等待认证和业务探测失败 |
+| 验证分流失败 | 核对 Windows 混合端口及 WSL 回环可达性。TLS 目标应使用证书对应的域名。排查时先用容器 SOCKS 做对照，见 [Clash 接入](clash-verge.md) |
 
 ## 定位问题
 

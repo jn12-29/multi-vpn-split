@@ -108,7 +108,10 @@ class Panel:
         button(footer, "刷新", self.poll, link=True).pack(side="right")
         self.log = tk.Text(root, height=9, width=60, wrap="word", relief="flat", padx=10, pady=8,
                            bg="#182941", fg="#e2ecfc", font=("Consolas", 10), state="disabled")
-        label(root, "关闭窗口不会断开已连接的通道", MUTED, 9).pack(side="bottom", anchor="w", pady=(6, 0))
+        bottom = tk.Frame(root, bg=BG)
+        bottom.pack(side="bottom", fill="x")
+        label(bottom, "关闭窗口不会断开已连接的通道", MUTED, 9).pack(side="left")
+        button(bottom, "安装与管理", lambda: os.startfile(ROOT / "install.cmd"), link=True).pack(side="right")
         self.worker(self.load)
         self.dispatch()
         self.timer()

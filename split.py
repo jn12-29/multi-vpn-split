@@ -47,9 +47,7 @@ def endpoint(value, schemes):
     return url.hostname
 
 
-def validate(cfg, live=False):
-    fields(cfg, ("local", "channels"), ("nested", "recovery"))
-    options = cfg.get("recovery", {})
+def validate_recovery(options):
     fields(options, (), recovery.DEFAULTS)
     options = recovery.DEFAULTS | options
     if type(options["enabled"]) is not bool:
@@ -60,7 +58,9 @@ def validate(cfg, live=False):
         raise ValueError("Use positive integer seconds and at least one recovery retry interval")
     if delays != sorted(delays):
         raise ValueError("Use non-decreasing retry intervals")
-    local = cfg["local"]
+
+
+def validate_local(local):
     fields(local, (*PORTS, "exclude"), ("clash_port",))
     ports = [local[p] for p in PORTS]
     if "clash_port" in local:
@@ -69,6 +69,12 @@ def validate(cfg, live=False):
         raise ValueError("Use distinct ports between 1024 and 65535")
     for value in local["exclude"]:
         ipaddress.IPv4Network(value)
+
+
+def validate(cfg, live=False):
+    fields(cfg, ("local", "channels"), ("nested", "recovery"))
+    validate_recovery(cfg.get("recovery", {}))
+    validate_local(cfg["local"])
     names, suffixes = set(), set()
     for ch in cfg["channels"]:
         fields(ch, ("name", "server", "suffix", "probe"), ("chromium", "verify"))
