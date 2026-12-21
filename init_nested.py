@@ -22,7 +22,8 @@ def verify_gateway(parent, settings):
     try:
         conn.connect()
         leaf = conn.sock.getpeercert(binary_form=True)
-        return hashlib.sha256(leaf).hexdigest() == settings["startup_pin_instead_of_client_check"]
+        pin = settings.get("startup_pin_instead_of_client_check")
+        return not pin or hashlib.sha256(leaf).hexdigest() == pin
     finally:
         conn.close()
 
@@ -49,7 +50,8 @@ def configure(home, template, parent, settings):
                                RemPwd="0", AutoLogin="0", ProfileUser="", ProfileInfo="")
     address = f"{settings['gateway']}:{settings['port']}"
     if ini["Session0"].get("LastLoginAddr", address) not in ("", address):
-        raise ValueError("The saved account belongs to another gateway. Use a clean volume.")
+        print("The saved account belongs to another gateway. Use a clean volume.", flush=True)
+        raise SystemExit(43)
     ini["Session0"].update(LastLoginAddr=address, ProfileName="nested.ini")
     profile = home / "config/nested.ini"
     config = configparser.ConfigParser(interpolation=None)

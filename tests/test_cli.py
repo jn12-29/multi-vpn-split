@@ -55,19 +55,61 @@ class SettingsTests(unittest.TestCase):
             with self.subTest(selected=selected), tempfile.TemporaryDirectory() as folder, \
                     patch("split.STATE", Path(folder)), patch("split.prepare", return_value=False) as prepare, \
                     patch("split.compose") as compose, patch("split.verify_clash") as verify:
-                marker = Path(folder) / "local/nested-stopped"
-                marker.parent.mkdir()
-                marker.touch()
+                local = Path(folder) / "local"
+                local.mkdir()
+                split.recovery.set_stopped(local, {"UniVPN"})
                 gateway.up(self.config, selected)
                 prepare.assert_called_once_with(self.config)
                 plan = gateway.ensure_channels.call_args.args[0]
                 self.assertEqual([ch["name"] for ch in plan["channels"]], expected)
                 self.assertEqual("nested" in plan, nested)
-                self.assertEqual(marker.exists(), not nested)
+                self.assertEqual("UniVPN" in split.recovery.stopped(local), not nested)
                 self.assertEqual(compose.call_count, 2 if nested else 1)
                 if nested:
                     self.assertEqual(compose.call_args.kwargs["parent"], "vpn-campus")
+                    self.assertEqual(compose.call_args.args[0], "create")
                 verify.assert_called_once_with(plan)
+
+    def test_selective_stop_and_resume(self):
+        self.config["nested"] = self.inner
+        gateway = split.Gateway(22810)
+        gateway.wait = Mock(return_value=[])
+        gateway.api = Mock(side_effect=[
+            [dict(name="Campus", id="a", status="running"), dict(name="Research", id="b", status="running")],
+            {}, {"channels": {"Research": {"online": True}}}])
+        gateway.ensure_channels = Mock(return_value={"Research": "b"})
+        with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), \
+                patch("split.prepare", return_value=False), patch("split.compose") as compose:
+            local = Path(folder) / "local"
+            local.mkdir()
+            gateway.stop(self.config, ["Campus"])
+            compose.assert_called_once_with("stop", "univpn", check=True)
+            gateway.api.assert_called_with("channels/a/stop", {})
+            self.assertEqual(split.recovery.stopped(local), {"Campus", "UniVPN"})
+            gateway.up(self.config, resume=True)
+            self.assertEqual(split.channel_names(gateway.ensure_channels.call_args.args[0]), {"Research"})
+            split.recovery.set_stopped(local, split.channel_names(self.config))
+            gateway.up(self.config, resume=True)
+            gateway.ensure_channels.assert_called_once()
+
+    def test_resume_does_not_undo_dashboard_stop(self):
+        self.config["nested"] = self.inner
+        gateway = split.Gateway(22810)
+        gateway.wait = Mock(return_value=[dict(name="Campus", status="stopped")])
+        gateway.ensure_channels = Mock(return_value={"Research": "b"})
+        gateway.api = Mock(return_value={"channels": {"Research": {"online": True}}})
+        with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), \
+                patch("split.prepare", return_value=False), patch("split.compose") as compose:
+            gateway.up(self.config, resume=True)
+            self.assertEqual(split.channel_names(gateway.ensure_channels.call_args.args[0]), {"Research"})
+            compose.assert_called_once_with("up", "-d", "app", check=True)
+
+    def test_recovery_options(self):
+        for key, value in [("enabled", 1), ("retry_intervals", []), ("retry_intervals", [30, 5]),
+                           ("check_interval", 0), ("login_timeout", False), ("unknown", True)]:
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                self.config["recovery"] = {key: value}
+                split.validate(self.config)
 
     def test_verify_nested_alone_and_reject_unknown_before_start(self):
         with patch("split.prepare") as prepare, self.assertRaises(ValueError):
@@ -105,8 +147,9 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(ini["ADVANCED"]["ClientServerCheck"], "1")
             self.assertEqual(ini["Session0"]["AutoLogin"], "0")
             self.inner["gateway"] = "192.0.2.25"
-            with self.assertRaises(ValueError):
+            with self.assertRaises(SystemExit) as result:
                 init_nested.configure(root, template, "vpn-def", self.inner)
+            self.assertEqual(result.exception.code, 43)
 
     def test_reuse_running_channel(self):
         gateway = split.Gateway(22810)

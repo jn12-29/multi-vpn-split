@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import sources
+from overlay import recovery
 
 ROOT = sources.ROOT
 CONFIG = Path.home() / ".config/multi-vpn-split/settings.toml"
@@ -47,7 +48,18 @@ def endpoint(value, schemes):
 
 
 def validate(cfg, live=False):
-    fields(cfg, ("local", "channels"), ("nested",))
+    fields(cfg, ("local", "channels"), ("nested", "recovery"))
+    options = cfg.get("recovery", {})
+    fields(options, (), recovery.DEFAULTS)
+    options = recovery.DEFAULTS | options
+    if type(options["enabled"]) is not bool:
+        raise ValueError("recovery.enabled must be a boolean")
+    delays = options["retry_intervals"]
+    if not isinstance(delays, list) or not delays or any(
+            type(n) is not int or n < 1 for n in [options["check_interval"], options["login_timeout"], *delays]):
+        raise ValueError("Use positive integer seconds and at least one recovery retry interval")
+    if delays != sorted(delays):
+        raise ValueError("Use non-decreasing retry intervals")
     local = cfg["local"]
     fields(local, (*PORTS, "exclude"), ("clash_port",))
     ports = [local[p] for p in PORTS]
@@ -116,11 +128,15 @@ def panel_info(cfg):
             "channels": channels}
 
 
+def channel_names(cfg):
+    return {ch["name"] for ch in panel_info(cfg)["channels"]}
+
+
 def select_channels(cfg, names, *, start=False):
     if not names:
         return cfg
     selected = set(names)
-    unknown = selected - {ch["name"] for ch in panel_info(cfg)["channels"]}
+    unknown = selected - channel_names(cfg)
     if unknown:
         raise ValueError("Unknown channel: " + ", ".join(sorted(unknown)))
     plan = {"local": cfg["local"]}
@@ -225,8 +241,9 @@ class Gateway:
         if shutil.which("explorer.exe"):
             subprocess.Popen(["explorer.exe", url])
 
-    def ensure_channels(self, cfg):
-        current = {c["name"]: c for c in self.wait()}
+    def ensure_channels(self, cfg, current=None):
+        if current is None:
+            current = {c["name"]: c for c in self.wait()}
         ids = {}
         for ch in cfg["channels"]:
             name = ch["name"]
@@ -242,22 +259,45 @@ class Gateway:
             ids[name] = item["id"]
         return ids
 
-    def up(self, cfg, names=None):
+    def up(self, cfg, names=None, *, resume=False):
+        local = STATE / "local"
+        stopped = recovery.stopped(local)
+        if resume:
+            names = channel_names(cfg) - stopped
+            if cfg.get("nested", {}).get("parent") in stopped:
+                names.discard("UniVPN")
+            if not names:
+                print("All channels are stopped.")
+                return
         plan = select_channels(cfg, names, start=True)
         # The gateway must keep every channel's routing policy even on partial starts.
         changed = prepare(cfg)
-        inner = plan.get("nested")
-        if inner:
-            (STATE / "local/nested-stopped").unlink(missing_ok=True)
+        if not resume and stopped & channel_names(plan):
+            recovery.set_stopped(local, stopped - channel_names(plan))
+        automatic = cfg.get("recovery", {}).get("enabled", True)
         compose("up", "-d", *(["--force-recreate"] if changed else []), "app", check=True)
         print("Dashboard:", self.url, flush=True)
-        ids = self.ensure_channels(plan)
+        if resume:
+            current = {c["name"]: c for c in self.wait()}
+            # A stop made in the web dashboard also survives Windows sign-in.
+            names -= {name for name, item in current.items() if item["status"] == "stopped"}
+            if cfg.get("nested", {}).get("parent") not in names:
+                names.discard("UniVPN")
+            if not names:
+                return
+            plan = select_channels(cfg, names)
+            ids = self.ensure_channels(plan, current)
+        else:
+            ids = self.ensure_channels(plan)
+        inner = plan.get("nested")
         pending = dict(ids)
         opened = set()
         start = time.monotonic()
         nested_start = None
+        last_state = None
         while time.monotonic() - start < 600:
-            status = self.api("auto-routes")["channels"]
+            snapshot = self.api("auto-routes")
+            status = snapshot["channels"]
             for name, cid in list(pending.items()):
                 if status.get(name, {}).get("online"):
                     print(name, "online", flush=True)
@@ -265,9 +305,11 @@ class Gateway:
                 elif name not in opened and time.monotonic() - start > 35:
                     self.login(f"/channel.html?id={cid}#login")
                     opened.add(name)
-            if inner and inner["parent"] not in pending:
-                if not nested_start:
-                    compose("up", "-d", "--pull", "never", "univpn",
+            if inner and status.get(inner["parent"], {}).get("online"):
+                if nested_start is None:
+                    # The gateway owns all starts when automatic recovery is enabled.
+                    action = ["create"] if automatic else ["up", "-d"]
+                    compose(*action, "--pull", "never", "univpn",
                             parent="vpn-" + ids[inner["parent"]], check=True)
                     nested_start = time.monotonic()
                 if status.get("UniVPN", {}).get("online"):
@@ -276,11 +318,19 @@ class Gateway:
                 else:
                     state = subprocess.check_output(["docker", "inspect", "-f",
                         "{{.State.Status}} {{.State.ExitCode}}", "mvsplit-univpn-1"], text=True).strip()
-                    if state == "exited 42":
+                    phase = snapshot.get("recovery", {}).get("state")
+                    if phase != last_state:
+                        print("UniVPN recovery:", phase, flush=True)
+                        last_state = phase
+                    if state == "exited 42" or phase == "certificate_changed":
                         raise RuntimeError("UniVPN certificate changed. Login blocked.")
-                    if state.startswith("exited"):
+                    if state == "exited 43":
+                        raise RuntimeError("The saved UniVPN account belongs to another gateway.")
+                    if not automatic and state.startswith("exited"):
                         raise RuntimeError("UniVPN startup failed. Check the parent and container logs.")
-                    if "UniVPN" not in opened and time.monotonic() - nested_start > 35:
+                    if (state.startswith("running") and "UniVPN" not in opened
+                            and phase not in ("probe_failed", "gateway_unreachable", "reconnecting")
+                            and time.monotonic() - nested_start > 35):
                         self.login("/local/univpn")
                         opened.add("UniVPN")
             if not pending and not inner:
@@ -290,15 +340,21 @@ class Gateway:
             time.sleep(5)
         raise RuntimeError("Timed out waiting for VPNs. Check the dashboard and internal probes.")
 
-    def stop(self):
-        (STATE / "local/nested-stopped").touch()
-        compose("stop", "univpn", check=True)
+    def stop(self, cfg, names=None):
+        selected = channel_names(select_channels(cfg, names))
+        if "nested" in cfg and cfg["nested"]["parent"] in selected:
+            selected.add("UniVPN")
+        local = STATE / "local"
+        recovery.set_stopped(local, recovery.stopped(local) | selected)
+        if "UniVPN" in selected:
+            compose("stop", "univpn", check=True)
         for item in self.api("channels"):
-            if item["status"] != "stopped":
+            if (not names or item["name"] in selected) and item["status"] != "stopped":
                 result = self.api(f"channels/{item['id']}/stop", {})
                 if result.get("stop_pending"):
                     raise RuntimeError("Stop pending. Check the dashboard before retrying.")
-        compose("stop", "app", "mihomo", check=True)
+        if not names:
+            compose("stop", "app", "mihomo", check=True)
 
 
 def main():
@@ -306,10 +362,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "panel", "clash", "verify", "stop"])
     parser.add_argument("--config", type=Path, default=CONFIG)
-    parser.add_argument("--channel", action="append", help="Channel to start or verify. Repeat to select several.")
+    parser.add_argument("--channel", action="append", help="Channel to start, stop or verify. Repeat as needed.")
+    parser.add_argument("--resume", action="store_true", help="Leave explicitly stopped channels off at sign-in.")
     args = parser.parse_args()
-    if args.channel and args.action not in ("up", "verify"):
-        parser.error("--channel only applies to up and verify")
+    if args.channel and args.action not in ("up", "stop", "verify"):
+        parser.error("--channel only applies to up, stop and verify")
+    if args.resume and (args.action != "up" or args.channel):
+        parser.error("--resume requires up without --channel")
     if args.action == "init":
         args.config.parent.mkdir(parents=True, exist_ok=True)
         with args.config.open("x") as f:
@@ -330,7 +389,7 @@ def main():
     elif args.action == "build":
         sources.build(cfg, STATE)
     elif args.action == "up":
-        gateway.up(cfg, args.channel)
+        gateway.up(cfg, args.channel, resume=args.resume)
     elif args.action == "verify":
         if "clash_port" not in cfg["local"]:
             raise ValueError("Set local.clash_port to the Clash mixed port first")
@@ -338,7 +397,7 @@ def main():
     elif args.action == "status":
         print(json.dumps(gateway.api("auto-routes"), indent=2, ensure_ascii=False))
     elif args.action == "stop":
-        gateway.stop()
+        gateway.stop(cfg, args.channel)
 
 
 if __name__ == "__main__":

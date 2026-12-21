@@ -15,6 +15,14 @@ from split import Gateway, ROOT
 BG, CARD, BORDER = "#f2f5fa", "#ffffff", "#dbe3ee"
 INK, MUTED, BLUE, GREEN, RED = "#142944", "#536983", "#185bd1", "#087354", "#af3425"
 FONT = "Microsoft YaHei UI"
+RECOVERY = {
+    "waiting_parent": "等待上级通道", "stopped": "已主动停止", "starting": "等待连接",
+    "reconnecting": "等待隧道恢复", "login_required": "请检查登录",
+    "certificate_changed": "证书变化，已阻止", "profile_changed": "请核对保存的账号",
+    "parent_changed": "请重新启动通道", "probe_failed": "内网服务探测失败",
+    "gateway_unreachable": "网关不可达", "start_failed": "容器启动失败",
+    "not_created": "尚未部署", "unavailable": "容器不可用", "disabled": "自动恢复已关闭",
+}
 
 
 def wsl(action, name=None):
@@ -184,6 +192,7 @@ class Panel:
         self.polling = False
         fresh = data and time.time() - data["updated"] < 90
         count = 0
+        recovery = data.get("recovery", {}) if fresh else {}
         for name, (status, routes, login, _) in self.rows.items():
             item = data["channels"].get(name, {}) if data else {}
             if fresh and item.get("online"):
@@ -199,6 +208,13 @@ class Panel:
                 self.verified.pop(name, None)
                 status.config(text="●  未连接" if fresh else "●  状态未知", fg=MUTED)
                 routes.config(text="")
+                phase = recovery.get("state") if name == "UniVPN" else None
+                if phase in RECOVERY:
+                    warning = phase in ("certificate_changed", "profile_changed", "login_required")
+                    status.config(text="●  " + RECOVERY[phase], fg=RED if warning else MUTED)
+                    if phase in ("gateway_unreachable", "start_failed"):
+                        due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
+                        routes.config(text=due + " 重试")
             if item.get("id"):
                 path = "local/univpn" if name == "UniVPN" else f"channel.html?id={item['id']}#login"
                 login.config(state="normal", command=lambda p=path: webbrowser.open(self.url + p))
@@ -226,7 +242,10 @@ class Panel:
         if action == "up":
             prepare_windows()
             self.stream(["cmd.exe", "/d", "/c", "connect.cmd", "--prepare"])
-        self.stream(wsl(action, name))
+        args = wsl(action, name)
+        if self.background:
+            args.append("--resume")
+        self.stream(args)
         self.events.put((self.done,))
 
     def stream(self, args):
@@ -241,6 +260,10 @@ class Panel:
 
     def progress(self, line):
         self.append_log(line)
+        if line.startswith("UniVPN recovery:"):
+            state = line.split()[-1]
+            if state in RECOVERY:
+                self.message.config(text="UniVPN · " + RECOVERY[state], fg=BLUE)
         if line.startswith("Sign in:"):
             self.root.deiconify()
             self.message.config(text="请在浏览器完成认证，也可点击对应的登录按钮", fg=BLUE)

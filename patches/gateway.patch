@@ -208,7 +208,7 @@ index 97d8b70..288d0f9 100644
 +    if (runtime == "byo" or resume_client) and ch.get("container_id"):
          try: manager.start(cid)
          except Exception as e:
-@@ -827,6 +856,20 @@ def api_proxies():
+@@ -827,6 +856,18 @@ def api_proxies():
      return {"proxies": manager.proxies()}
  
  
@@ -221,9 +221,7 @@ index 97d8b70..288d0f9 100644
 +
 +@app.get("/api/auto-routes")
 +def auto_status():
-+    return {"updated": auto_routes.updated, "channels": {
-+        v["name"]: {"id": cid, "online": v["online"], "networks": len(v["networks"])}
-+        for cid, v in auto_routes.current.items()}}
++    return auto_routes.status()
 +
 +
  @app.get("/clash/vpn-rules.yaml", response_class=PlainTextResponse)

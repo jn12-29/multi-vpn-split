@@ -89,7 +89,7 @@ python3 split.py up
 
 「在线」来自网关的隧道探测和路由信息。配置了 `local.clash_port` 时，启动会验证所选通道，也可以点「验证分流」单独检查全部通道。面板显示本次打开期间最近通过 Clash 验证的时间，通道离线后清除。失败时会展开日志。
 
-要在 Windows 登录后自动连接全部通道，在 `shell:startup` 放入同一快捷方式并在目标末尾加 ` --background`。只有需要认证或启动失败时才显示窗口。
+要在 Windows 登录后自动连接，在 `shell:startup` 放入同一快捷方式并在目标末尾加 ` --background`。只有需要认证或启动失败时才显示窗口。后台启动使用 `up --resume`，跳过用脚本明确停用的通道和管理台中已停用的 aTrust。
 
 ### 按需启动
 
@@ -100,13 +100,20 @@ python3 split.py up --channel Research
 python3 split.py up --channel Campus --channel Research
 python3 split.py up --channel UniVPN
 python3 split.py verify --channel UniVPN
+python3 split.py stop --channel UniVPN
+python3 split.py stop --channel Campus
+python3 split.py up --resume
 ```
 
-启动 UniVPN 会先启动或复用其父通道，单独验证 UniVPN 只检查内层目标。选择部分通道时会保留完整分流配置和其他已在线的通道。Docker 重启仍会按容器原有策略恢复会话。执行 `python3 split.py stop` 后，单独启动父通道不会连带恢复 UniVPN。
+启动 UniVPN 会先启动或复用其父通道，单独验证 UniVPN 只检查内层目标。选择部分通道时会保留完整分流配置和其他已在线的通道。
+
+`stop --channel UniVPN` 保留父通道。用脚本停父通道时也会停 UniVPN。主动停止的选择保存在本机状态目录，单独启动父通道不会连带恢复已停用的 UniVPN。手动点「全部启动」、双击 `connect.cmd` 或执行不带参数的 `up` 会重新启用全部通道。请用项目命令停用通道，直接停止 Docker 容器可能被判定为异常退出。
+
+网关按 `[recovery]` 配置监测嵌套连接。父通道离线时等待，恢复后通过父代理检查内层网关。运行 `python3 split.py status` 查看恢复状态、重试时间和路由，详见[恢复策略与排障](docs/univpn.md#自动恢复)。
 
 ### 更新和回退
 
-- 日常启动复用正在运行的 aTrust，正常停用后优先原地启动。除浏览器目录外，服务与设备资料也保存在通道卷内。Docker 重启后，网关等父通道可用再尝试恢复既有 UniVPN。关机后原进程、网络连接和内存不会保留，能否免登录取决于客户端及机构认证策略。
+- 日常启动复用正在运行的 aTrust，正常停用后优先原地启动。除浏览器目录外，服务与设备资料也保存在通道卷内。关机后原进程、网络连接和内存不会保留，能否免登录取决于客户端及机构认证策略。
 - 更新时在项目目录执行 `git pull --ff-only`、`python3 split.py build` 和 `python3 split.py up`。更新容器镜像后，已在线的 aTrust 客户端会保留到下次重建通道。
 - 修改后缀或排除网段后再次执行 `up`。改端口或网关后重新生成 Clash 脚本。现有同名通道的地址、探测目标或类型不符时，先在管理页核对并处理旧通道。切换镜像类型前重新 `build`。
 - 回退时先恢复备份的 Clash 脚本并重载，再执行 `python3 split.py stop`。只停容器会让 Clash 继续匹配缓存规则。停止保留会话卷，管理端和代理随之关闭。

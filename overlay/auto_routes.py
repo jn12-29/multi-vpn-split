@@ -11,12 +11,14 @@ import docker
 import yaml
 
 import store
+from recovery import Recovery
 from ruleutil import normalize_stored_rule
 
 ENABLED = os.getenv("AUTO_ROUTES") == "1"
 SETTINGS = json.loads(Path("/local/settings.json").read_text()) if ENABLED else {}
 SUFFIXES = {ch["name"]: ch["suffix"] for ch in SETTINGS.get("channels", [])}
 NESTED = SETTINGS.get("nested")
+recovery = Recovery(NESTED, SETTINGS.get("recovery", {})) if NESTED else None
 INNER = "univpn"
 CLASSIFIER = "domain-policy"
 RESERVED = tuple(map(ip.ip_network, [
@@ -95,7 +97,7 @@ def discover(dc, channels, previous):
         parent = any(c["name"] == NESTED["parent"] and c["online"] for c in snapshot.values())
         routes = read_routes(dc, "mvsplit-univpn-1", NESTED["interface"]) if parent else []
         online = bool(routes) and manager._probe_once(dict(id=INNER, probe_url=NESTED["probe"]))[0]
-        snapshot[INNER] = dict(name="UniVPN", online=online,
+        snapshot[INNER] = dict(name="UniVPN", online=online, tunnel=bool(routes),
                                routes=routes or previous.get(INNER, {}).get("routes", []))
     # Keep offline destinations on the original VPN, never on a public proxy.
     for info in snapshot.values():
@@ -153,30 +155,30 @@ def sync():
     updated = int(time.time())
 
 
-def resume_nested(dc, snapshot):
-    """On gateway boot, resume the previous desktop once its parent is usable."""
-    if Path("/local/nested-stopped").exists():
-        return True
-    if not any(ch["name"] == NESTED["parent"] and ch["online"] for ch in snapshot.values()):
-        return False
-    try:
-        client = dc.containers.get("mvsplit-univpn-1")
-    except docker.errors.NotFound:
-        return True  # First provisioning belongs to the CLI.
-    state = client.attrs["State"]
-    if state["Status"] == "exited" and state["ExitCode"] != 42:
-        client.start()
-    return True
+def status():
+    result = {"updated": updated, "channels": {
+        v["name"]: {"id": cid, "online": v["online"], "networks": len(v["networks"])}
+        for cid, v in current.items()}}
+    if recovery:
+        result["recovery"] = recovery.status
+    return result
 
 
 async def watch():
-    resume = bool(NESTED)
+    import manager
+    check_at = 0
     while True:
+        delay = 20
         try:
             await asyncio.to_thread(sync)
-            if resume:
-                import manager
-                resume = not await asyncio.to_thread(resume_nested, manager.dc, current)
+            if recovery:
+                if time.monotonic() >= check_at:
+                    await asyncio.to_thread(recovery.tick, manager.dc, current)
+                    now = time.monotonic()
+                    check_at = now + recovery.options["check_interval"]
+                    if recovery.next_try > now:
+                        check_at = min(check_at, recovery.next_try)
+                delay = min(delay, max(0, check_at - time.monotonic()))
         except Exception:
-            log.exception("Tunnel route refresh failed")
-        await asyncio.sleep(20)
+            log.exception("Route refresh or nested recovery failed")
+        await asyncio.sleep(delay)

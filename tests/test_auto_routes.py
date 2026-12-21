@@ -73,27 +73,133 @@ def test_nested_requires_parent_and_probe(monkeypatch):
     assert ar.discover(None, [campus], {})[ar.INNER]["online"]
 
 
-def test_boot_waits_for_parent_and_honors_pin_failure(monkeypatch):
-    monkeypatch.setattr(ar, "NESTED", {"parent": "Campus"})
+@pytest.fixture
+def loop(monkeypatch, tmp_path):
+    import init_nested
+    import recovery
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(recovery, "time", Mock(monotonic=clock, time=clock))
+    check = Mock(return_value=True)
+    monkeypatch.setattr(init_nested, "verify_gateway", check)
     dc = Mock()
-    client = dc.containers.get.return_value
-    client.attrs = {"State": {"Status": "exited", "ExitCode": 42}}
-    snapshot = {"a": {"name": "Campus", "online": False}}
-    assert not ar.resume_nested(dc, snapshot)
-    dc.containers.get.assert_not_called()
+    container = dc.containers.get.return_value
+    container.attrs = {"State": {"Status": "exited", "ExitCode": 1},
+                       "Config": {"Env": ["PARENT_HOST=vpn-a"]}}
+    snapshot = {"a": dict(name="Campus", online=True),
+                "univpn": dict(name="UniVPN", online=False, tunnel=False)}
+    ctl = recovery.Recovery({"parent": "Campus"}, {"retry_intervals": [5, 15]}, tmp_path)
+
+    def step(seconds=0):
+        clock.return_value += seconds
+        ctl.tick(dc, snapshot)
+        return ctl.status["state"]
+
+    return ctl, step, snapshot, container, check
+
+
+def test_wait_for_parent_and_gateway_with_backoff(loop):
+    ctl, step, snapshot, client, check = loop
+    snapshot["a"]["online"] = False
+    assert step() == "waiting_parent"
+    check.assert_not_called()
     snapshot["a"]["online"] = True
-    assert ar.resume_nested(dc, snapshot)
+    check.side_effect = [TimeoutError(), OSError(), True, True]
+    assert step() == "gateway_unreachable"
+    assert ctl.status["retry_at"] == 105
+    assert step(4) == "gateway_unreachable"
+    check.assert_called_once_with("vpn-a", ctl.nested)
+    assert step(1) == "gateway_unreachable"
+    assert ctl.status["retry_at"] == 120
     client.start.assert_not_called()
-    client.attrs["State"]["ExitCode"] = 0
-    assert ar.resume_nested(dc, snapshot)
+    assert step(15) == "starting"
     client.start.assert_called_once()
+    assert step(14) == "starting"
+    client.start.assert_called_once()
+    assert step(1) == "starting"
+    assert client.start.call_count == 2
+    snapshot["univpn"].update(online=True, tunnel=True)
+    assert step() == "online"
+    assert ctl.attempts == 0
 
 
-def test_explicit_stop_disables_nested_boot(monkeypatch, tmp_path):
-    marker = tmp_path / "nested-stopped"
-    marker.touch()
-    monkeypatch.setattr(ar, "Path", lambda path: marker)
-    monkeypatch.setattr(ar, "NESTED", {"parent": "Campus"})
-    dc = Mock()
-    assert ar.resume_nested(dc, {"a": {"name": "Campus", "online": True}})
-    dc.containers.get.assert_not_called()
+def test_do_not_disrupt_authentication_or_service_outage(loop):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    assert step() == "starting"
+    assert step(90) == "login_required"
+    assert step(500) == "login_required"
+    snapshot["univpn"].update(online=True, tunnel=True)
+    assert step() == "online"
+    snapshot["univpn"]["online"] = False
+    assert step(500) == "probe_failed"
+    client.restart.assert_not_called()
+    check.assert_not_called()
+
+
+def test_parent_loss_then_one_reconnect_and_pause_for_login(loop):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    snapshot["univpn"].update(online=True, tunnel=True)
+    assert step() == "online"
+    snapshot["a"]["online"] = False
+    snapshot["univpn"].update(online=False, tunnel=False)
+    assert step(300) == "waiting_parent"
+    snapshot["a"]["online"] = True
+    assert step(300) == "reconnecting"
+    assert step(89) == "reconnecting"
+    client.restart.assert_not_called()
+    check.side_effect = [OSError(), True]
+    assert step(1) == "gateway_unreachable"
+    assert step(5) == "starting"
+    assert step(90) == "login_required"
+    assert step(300) == "login_required"
+    client.restart.assert_called_once_with(timeout=10)
+
+
+@pytest.mark.parametrize("code,state", [(42, "certificate_changed"), (43, "profile_changed")])
+def test_terminal_client_errors(loop, code, state):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["ExitCode"] = code
+    assert step() == step(100) == state
+    client.start.assert_not_called()
+    check.assert_not_called()
+
+
+def test_pin_mismatch_blocks_retries_even_after_parent_returns(loop):
+    ctl, step, snapshot, client, check = loop
+    check.return_value = False
+    assert step() == "certificate_changed"
+    snapshot["a"]["online"] = False
+    step(60)
+    snapshot["a"]["online"] = True
+    assert step(60) == "certificate_changed"
+    check.assert_called_once()
+    client.start.assert_not_called()
+
+
+def test_disabled_or_stopped_or_wrong_parent(loop):
+    import recovery
+    ctl, step, snapshot, client, check = loop
+    ctl.options["enabled"] = False
+    assert step() == "disabled"
+    ctl.options["enabled"] = True
+    recovery.set_stopped(ctl.local, {"UniVPN"})
+    assert step() == "stopped"
+    recovery.set_stopped(ctl.local, set())
+    client.attrs["Config"]["Env"] = ["PARENT_HOST=vpn-other"]
+    assert step() == "parent_changed"
+    check.assert_not_called()
+    client.start.assert_not_called()
+
+
+def test_stop_during_gateway_probe(loop):
+    import recovery
+    ctl, step, snapshot, client, check = loop
+
+    def stop(*args):
+        recovery.set_stopped(ctl.local, {"Campus"})
+        return True
+
+    check.side_effect = stop
+    assert step() == "stopped"
+    client.start.assert_not_called()

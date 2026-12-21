@@ -32,6 +32,7 @@ def checkout(root, component):
     finally:
         os.umask(previous)
     if component == "gateway":
+        shutil.copy(ROOT / "init_nested.py", path / "app")
         for file in (ROOT / "overlay").iterdir():
             if file.is_file():
                 dest = "static/js" if file.suffix == ".js" else ""

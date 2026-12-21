@@ -24,6 +24,13 @@ server = "https://vpn.research.example:1443/"
 suffix = "research.example"
 probe = "ssh://jump.research.example:22"
 
+# Optional nested recovery. Times are in seconds.
+[recovery]
+enabled = true
+check_interval = 20
+retry_intervals = [5, 15, 30, 60, 120]
+login_timeout = 90
+
 # Optional. Supply a locally built compatible Linux GUI image.
 # [nested]
 # parent = "Campus"
