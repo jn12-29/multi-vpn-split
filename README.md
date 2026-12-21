@@ -35,7 +35,7 @@ cd multi-vpn-split
 python3 split.py init
 ```
 
-编辑生成的 `settings.toml`。[示例配置](settings.example.toml) 中的地址都需要替换。只有一个 VPN 时删除多余的 `[[channels]]` 段。
+编辑 WSL 中的 `~/.config/multi-vpn-split/settings.toml`。个人配置在仓库外，运行状态保存在 `~/.local/share/multi-vpn-split` 和 Docker 卷。替换[示例配置](settings.example.toml)中的地址，只有一个 VPN 时删除多余的 `[[channels]]` 段。
 
 | 字段 | 填写方式 |
 | --- | --- |
@@ -71,12 +71,15 @@ python3 split.py up
 
 3. 备份当前 Clash Verge 扩展脚本。空脚本可粘贴命令输出的完整 JavaScript。已有 `main` 时，只追加 `withMultiVpn` 函数，并在原函数最后返回 `return withMultiVpn(config);`，其中 `config` 是原脚本处理完的配置对象。保留订阅和其余规则。请预留名称 `mvsplit`、`mvsplit-auto`。
 4. 保存并重载。用浏览器分别打开内网站点、机构公网网站和普通公网网站。在 Clash 连接面板核对路径。按 IP 访问的 SSH 等应用需要使用代理或进入 TUN。外部 `ping` 无法验证 SOCKS 分流。
+5. 可选。在 `[local]` 中填写 `clash_port`（Clash 混合端口），执行 `python3 split.py verify`。此后每次 `up` 都会从 WSL 通过 Clash 逐个验证服务，要求 WSL 能访问 Windows 回环端口。默认检查各自的 `probe`，SSH 要求返回协议标识，TLS 要求系统信任证书且主机名匹配。如果 aTrust 的内部探活目标使用自签证书，可给该通道另设 `verify = "tls://office.campus.example:443"`。
 
 脚本只生成到标准输出。项目不会自动改写 Clash 文件、系统代理、Windows 服务、路由表或防火墙。无需开启 Clash 的局域网访问。WSL 和回送端口的条件见 [分流与排障](docs/routing.md)。
 
 ## 日常使用和回退
 
-- 双击 `connect.cmd`，或执行 `python3 split.py up`。会话有效时复用登录状态。重新认证由 VPN 服务端决定。
+- 双击 `connect.cmd`，或执行 `python3 split.py up`。Windows 安装了带 Tk 的 Python 3 时，也可用 `pythonw.exe` 打开 `connect.pyw`，显示进度窗口并按需启动安装在默认路径的 Clash Verge。要在 Windows 登录后静默连接，可在 `shell:startup` 放入目标为 `"C:\path\to\pythonw.exe" "D:\path\to\connect.pyw" --background` 的快捷方式。需要认证或启动失败时窗口才会显示。
+- 日常启动复用正在运行的 aTrust，正常停用后优先原地启动。除浏览器目录外，服务与设备资料也保存在通道卷内。Docker 重启后，网关等父通道可用再尝试恢复既有 UniVPN。关机后原进程、网络连接和内存不会保留，能否免登录取决于客户端及机构认证策略。
+- 更新时在项目目录执行 `git pull --ff-only`、`python3 split.py build` 和 `python3 split.py up`。更新容器镜像后，已在线的 aTrust 客户端会保留到下次重建通道。
 - 修改后缀或排除网段后再次执行 `up`。改端口或网关后重新生成 Clash 脚本。现有同名通道的地址、探测目标或类型不符时，先在管理页核对并处理旧通道。切换镜像类型前重新 `build`。
 - 回退时先恢复备份的 Clash 脚本并重载，再执行 `python3 split.py stop`。只停容器会让 Clash 继续匹配缓存规则。停止保留会话卷，管理端和代理随之关闭。
 

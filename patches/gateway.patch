@@ -2,10 +2,13 @@ diff --git a/app/adapters.py b/app/adapters.py
 index e60c9fe..32d300c 100644
 --- a/app/adapters.py
 +++ b/app/adapters.py
-@@ -60,6 +60,9 @@ def _build_hagb(ch, spec, vnc_pwd, vpn_net):
+@@ -60,6 +60,12 @@ def _build_hagb(ch, spec, vnc_pwd, vpn_net):
          "network": vpn_net,
          "restart_policy": {"Name": "unless-stopped"},
      }
++    if ch["vpn_type"] in ("atrust", "atrust_chromium"):
++        from pathlib import Path
++        kw["command"] = ["bash", "-c", Path(__file__).with_name("atrust_start.sh").read_text()]
 +    if env.get("CHROMIUM"):
 +        kw["environment"]["LOGIN_URL"] = ch["server"]
 +        kw["extra_hosts"] = {"localhost.sangfor.com.cn": "127.0.0.1"}
@@ -190,7 +193,22 @@ index 97d8b70..288d0f9 100644
      url = (f"http://127.0.0.1:{port}/vnc.html"
             f"?path=websockify/&autoconnect=true&resize={resize}&password={ch['vnc_password']}")
      return {"url": url}
-@@ -827,6 +855,20 @@ def api_proxies():
+@@ -499,4 +527,4 @@
+ @app.post("/api/channels/{cid}/start")
+ @channel_state.serialized
+-def start(cid):
++def start(cid, reuse: bool = False):
+     # hagb(EC/aTrust)的守护进程与 oss 经 exec 注入的隧道都扛不住原地 docker start
+@@ -519,6 +547,7 @@ def start(cid):
+         runtime = registry.get(ch["vpn_type"]).get("runtime")
+     except KeyError:
+         runtime = None
+-    if runtime == "byo" and ch.get("container_id"):
++    resume_client = reuse and ch["vpn_type"] in ("atrust", "atrust_chromium")
++    if (runtime == "byo" or resume_client) and ch.get("container_id"):
+         try: manager.start(cid)
+         except Exception as e:
+@@ -827,6 +856,20 @@ def api_proxies():
      return {"proxies": manager.proxies()}
  
  

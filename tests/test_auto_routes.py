@@ -1,4 +1,5 @@
 from ipaddress import ip_network
+from unittest.mock import Mock
 
 import pytest
 
@@ -70,3 +71,19 @@ def test_nested_requires_parent_and_probe(monkeypatch):
     assert not ar.discover(None, [campus], {})[ar.INNER]["online"]
     monkeypatch.setattr(manager, "_probe_once", lambda ch: (ch["id"] == "univpn", 1))
     assert ar.discover(None, [campus], {})[ar.INNER]["online"]
+
+
+def test_boot_waits_for_parent_and_honors_pin_failure(monkeypatch):
+    monkeypatch.setattr(ar, "NESTED", {"parent": "Campus"})
+    dc = Mock()
+    client = dc.containers.get.return_value
+    client.attrs = {"State": {"Status": "exited", "ExitCode": 42}}
+    snapshot = {"a": {"name": "Campus", "online": False}}
+    assert not ar.resume_nested(dc, snapshot)
+    dc.containers.get.assert_not_called()
+    snapshot["a"]["online"] = True
+    assert ar.resume_nested(dc, snapshot)
+    client.start.assert_not_called()
+    client.attrs["State"]["ExitCode"] = 0
+    assert ar.resume_nested(dc, snapshot)
+    client.start.assert_called_once()

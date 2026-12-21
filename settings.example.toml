@@ -1,9 +1,11 @@
-# Copy to settings.toml and replace all example hosts. Never put passwords here.
+# Run split.py init and replace all example hosts. Never put passwords here.
 [local]
 ui_port = 22810
 proxy_port = 22811
 return_port = 22812
 desktop_port = 22813
+# Enable after installing the Clash script. Use your local mixed port.
+# clash_port = 7890
 # Add physical LANs here if WSL is in NAT mode.
 exclude = []
 
@@ -12,6 +14,8 @@ name = "Campus"
 server = "https://vpn.campus.example/"
 suffix = "campus.example"
 probe = "tls://portal.campus.example:443"
+# Optional alternative for the end-to-end Clash check (requires a trusted certificate).
+# verify = "tls://office.campus.example:443"
 chromium = true
 
 [[channels]]

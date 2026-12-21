@@ -8,6 +8,7 @@ if errorlevel 1 (
 wsl.exe --cd "%~dp0." -- python3 split.py up
 if not errorlevel 1 exit /b 0
 :failed
+if "%~1"=="--gui" exit /b 1
 echo Check Docker Desktop, the default WSL distribution and settings.toml.
 pause
 exit /b 1

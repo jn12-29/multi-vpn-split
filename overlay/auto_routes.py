@@ -153,10 +153,28 @@ def sync():
     updated = int(time.time())
 
 
+def resume_nested(dc, snapshot):
+    """On gateway boot, resume the previous desktop once its parent is usable."""
+    if not any(ch["name"] == NESTED["parent"] and ch["online"] for ch in snapshot.values()):
+        return False
+    try:
+        client = dc.containers.get("mvsplit-univpn-1")
+    except docker.errors.NotFound:
+        return True  # First provisioning belongs to the CLI.
+    state = client.attrs["State"]
+    if state["Status"] == "exited" and state["ExitCode"] != 42:
+        client.start()
+    return True
+
+
 async def watch():
+    resume = bool(NESTED)
     while True:
         try:
             await asyncio.to_thread(sync)
+            if resume:
+                import manager
+                resume = not await asyncio.to_thread(resume_nested, manager.dc, current)
         except Exception:
             log.exception("Tunnel route refresh failed")
         await asyncio.sleep(20)

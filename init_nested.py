@@ -1,12 +1,30 @@
 """Seed a dedicated UniVPN volume. The client owns credentials and TLS decisions."""
 import configparser
+import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
 import pwd
+import ssl
 
 HOME = Path("/home/vpnuser/UniVPN")
 APP = Path("/usr/local/UniVPN")
+
+
+def verify_gateway(parent, settings):
+    """Check the leaf through the exact parent proxy before starting the GUI."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    conn = http.client.HTTPSConnection(parent, 8888, timeout=8, context=context)
+    conn.set_tunnel(settings["gateway"], settings["port"])
+    try:
+        conn.connect()
+        leaf = conn.sock.getpeercert(binary_form=True)
+        return hashlib.sha256(leaf).hexdigest() == settings["startup_pin_instead_of_client_check"]
+    finally:
+        conn.close()
 
 
 def configure(home, template, parent, settings):
@@ -18,7 +36,13 @@ def configure(home, template, parent, settings):
     path = home / "sysconfig.ini"
     with (path if path.exists() else template).open(encoding="utf-8-sig") as source:
         ini.read_file(source)
-    ini["ADVANCED"].update(ClientLastAccessSession="nested.ini", ClientServerCheck="1")
+    pinned = "startup_pin_instead_of_client_check" in settings
+    if pinned and not verify_gateway(parent, settings):
+        print("Gateway certificate mismatch. Login blocked.", flush=True)
+        raise SystemExit(42)
+    if pinned:
+        print("Gateway certificate verified through parent proxy.", flush=True)
+    ini["ADVANCED"].update(ClientLastAccessSession="nested.ini", ClientServerCheck="0" if pinned else "1")
     ini["PROXY"].update(ProxyType="3", ProxyAddr=parent, ProxyPort="8888")
     if "Session0" not in ini:
         ini["Session0"] = dict(ConnectType="1", ProfileName="nested.ini", AuthType="0",
@@ -26,7 +50,7 @@ def configure(home, template, parent, settings):
     address = f"{settings['gateway']}:{settings['port']}"
     if ini["Session0"].get("LastLoginAddr", address) not in ("", address):
         raise ValueError("The saved account belongs to another gateway. Use a clean volume.")
-    ini["Session0"]["LastLoginAddr"] = address
+    ini["Session0"].update(LastLoginAddr=address, ProfileName="nested.ini")
     profile = home / "config/nested.ini"
     config = configparser.ConfigParser(interpolation=None)
     config.optionxform = str

@@ -15,6 +15,7 @@ Windows 脚本在原规则前加入两条规则。命中的本机或 TUN TCP 交
 | 现象 | 检查 |
 | --- | --- |
 | 登录成功但显示离线 | 确认探测服务能稳定完成 SSH banner 或 TLS 握手，端口正确。用 `docker exec vpn-<id> ip -4 route show dev utun7` 检查隧道路由 |
+| 网页能打开，客户端提示核心服务异常 | 先检查 `docker exec -u sangfor vpn-<id> test -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent`。如果权限正常，查看 `docker top vpn-<id> -eo pid,comm,stat,wchan`。进程长期处于 D 状态时，检查 WSL 内核日志中的阻塞调用，避免频繁尝试登录 |
 | IP 能用，域名失败 | 用 `curl --proxy socks5h://127.0.0.1:22811 --noproxy "" -I https://portal.campus.example/` 对照。确认后缀、客户端 DNS 地址 `198.18.255.1` 和 `dnsproxyAccess.log` 格式。不要公开日志原文 |
 | 机构公网子域失败 | 开启 Clash 脚本后，在网关容器中运行 `docker exec mvsplit-app-1 python -c "import socket; socket.create_connection(('host.docker.internal',22812),3).close()"`。检查 Docker Desktop 能否访问 Windows 回环监听。端口不通时保留原脚本，先排查 Docker 网络 |
 | 网关管理页打不开 | 在 WSL 检查 `curl --noproxy '*' http://127.0.0.1:22810/api/auto-routes` 和 `docker compose --project-directory ~/.local/share/multi-vpn-split ps`。修改过端口时替换示例值 |

@@ -1,5 +1,6 @@
 """Multi VPN Split CLI. Run in the WSL distribution connected to Docker Desktop."""
 import argparse
+import http.client
 import ipaddress
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import ssl
 import subprocess
 import sys
 import time
@@ -18,6 +20,7 @@ from urllib.request import ProxyHandler, Request, build_opener
 import sources
 
 ROOT = sources.ROOT
+CONFIG = Path.home() / ".config/multi-vpn-split/settings.toml"
 STATE = Path(os.getenv("MVSPLIT_HOME", Path.home() / ".local/share/multi-vpn-split"))
 PORTS = ("ui_port", "proxy_port", "return_port", "desktop_port")
 HTTP = build_opener(ProxyHandler({}))
@@ -46,15 +49,19 @@ def endpoint(value, schemes):
 def validate(cfg, live=False):
     fields(cfg, ("local", "channels"), ("nested",))
     local = cfg["local"]
-    fields(local, (*PORTS, "exclude"))
+    fields(local, (*PORTS, "exclude"), ("clash_port",))
     ports = [local[p] for p in PORTS]
+    if "clash_port" in local:
+        ports.append(local["clash_port"])
     if len(set(ports)) != len(ports) or any(type(p) is not int or not 1024 <= p <= 65535 for p in ports):
-        raise ValueError("Use four distinct ports between 1024 and 65535")
+        raise ValueError("Use distinct ports between 1024 and 65535")
     for value in local["exclude"]:
         ipaddress.IPv4Network(value)
     names, suffixes = set(), set()
     for ch in cfg["channels"]:
-        fields(ch, ("name", "server", "suffix", "probe"), ("chromium",))
+        fields(ch, ("name", "server", "suffix", "probe"), ("chromium", "verify"))
+        if "verify" in ch:
+            endpoint(ch["verify"], ("tls", "ssh"))
         name, suffix = ch["name"], ch["suffix"]
         if name in names or not name.strip() or name == "UniVPN":
             raise ValueError("Use unique channel names other than UniVPN")
@@ -73,7 +80,11 @@ def validate(cfg, live=False):
         raise ValueError("Configure at least one aTrust channel")
     if "nested" in cfg:
         inner = cfg["nested"]
-        fields(inner, ("parent", "gateway", "port", "interface", "probe", "image"))
+        fields(inner, ("parent", "gateway", "port", "interface", "probe", "image"),
+               ("startup_pin_instead_of_client_check",))
+        if "startup_pin_instead_of_client_check" in inner and not re.fullmatch(
+                r"[0-9a-f]{64}", inner["startup_pin_instead_of_client_check"]):
+            raise ValueError("Expected a lowercase SHA-256 certificate fingerprint")
         if inner["parent"] not in names:
             raise ValueError("nested.parent must name an aTrust channel")
         ipaddress.IPv4Address(inner["gateway"])
@@ -117,14 +128,51 @@ def prepare(cfg):
         config.write_text(template.replace("__SECRET__", env["CONTROLLER_SECRET"]))
     settings = local / "settings.json"
     changed = settings.exists() and json.loads(settings.read_text()) != cfg
-    settings.write_text(json.dumps(cfg))
-    (local / "connected.json").write_bytes(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "up"]))
+    if changed or not settings.exists():
+        settings.write_text(json.dumps(cfg))
+    addresses = local / "connected.new"
+    addresses.write_bytes(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "up"]))
+    addresses.replace(local / "connected.json")
     return changed
 
 
 def compose(*args, parent="", **kwargs):
     return subprocess.run(["docker", "compose", "--profile", "nested", *args], cwd=STATE,
                           env=dict(os.environ, PARENT_HOST=parent), **kwargs)
+
+
+def check_service(port, url):
+    target = urlsplit(url)
+    proxy = http.client.HTTPConnection("127.0.0.1", port, timeout=7)
+    proxy.set_tunnel(target.hostname, target.port)
+    try:
+        proxy.connect()
+        if target.scheme == "ssh":
+            with proxy.sock.makefile("rb") as stream:
+                return stream.read(4) == b"SSH-"
+        with ssl.create_default_context().wrap_socket(proxy.sock, server_hostname=target.hostname):
+            return True
+    except (OSError, http.client.HTTPException):
+        return False
+    finally:
+        proxy.close()
+
+
+def verify_clash(cfg):
+    port = cfg["local"]["clash_port"]
+    checks = {ch["name"]: ch.get("verify", ch["probe"]) for ch in cfg["channels"]}
+    if "nested" in cfg:
+        checks["UniVPN"] = cfg["nested"]["probe"]
+    deadline = time.monotonic() + 75
+    while checks:
+        for name, url in list(checks.items()):
+            if check_service(port, url):
+                print(name, "verified via Clash", flush=True)
+                del checks[name]
+        if checks:
+            if time.monotonic() >= deadline:
+                raise RuntimeError("Check Clash routing for " + ", ".join(checks))
+            time.sleep(4)
 
 
 class Gateway:
@@ -164,7 +212,7 @@ class Gateway:
             elif any(item[k] != v for k, v in desired.items()):
                 raise ValueError(f"Saved channel {name} differs. Review it in the dashboard.")
             elif item["status"] in ("error", "stopped", "down"):
-                self.api(f"channels/{item['id']}/start", {})
+                self.api(f"channels/{item['id']}/start?reuse=true", {})
             ids[name] = item["id"]
         return ids
 
@@ -195,10 +243,19 @@ class Gateway:
                 elif status.get("UniVPN", {}).get("online"):
                     print("UniVPN online", flush=True)
                     inner = None
-                elif "UniVPN" not in opened and time.monotonic() - nested_start > 35:
-                    self.login("/local/univpn")
-                    opened.add("UniVPN")
+                else:
+                    state = subprocess.check_output(["docker", "inspect", "-f",
+                        "{{.State.Status}} {{.State.ExitCode}}", "mvsplit-univpn-1"], text=True).strip()
+                    if state == "exited 42":
+                        raise RuntimeError("UniVPN certificate changed. Login blocked.")
+                    if state.startswith("exited"):
+                        raise RuntimeError("UniVPN startup failed. Check the parent and container logs.")
+                    if "UniVPN" not in opened and time.monotonic() - nested_start > 35:
+                        self.login("/local/univpn")
+                        opened.add("UniVPN")
             if not pending and not inner:
+                if "clash_port" in cfg["local"]:
+                    verify_clash(cfg)
                 return
             time.sleep(5)
         raise RuntimeError("Timed out waiting for VPNs. Check the dashboard and internal probes.")
@@ -216,12 +273,14 @@ class Gateway:
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "clash", "stop"])
-    parser.add_argument("--config", type=Path, default=ROOT / "settings.toml")
+    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "clash", "verify", "stop"])
+    parser.add_argument("--config", type=Path, default=CONFIG)
     args = parser.parse_args()
     if args.action == "init":
+        args.config.parent.mkdir(parents=True, exist_ok=True)
         with args.config.open("x") as f:
             f.write((ROOT / "settings.example.toml").read_text())
+        print(args.config)
         return
     if args.action == "test":
         return sources.test()
@@ -236,6 +295,10 @@ def main():
         sources.build(cfg, STATE)
     elif args.action == "up":
         gateway.up(cfg)
+    elif args.action == "verify":
+        if "clash_port" not in cfg["local"]:
+            raise ValueError("Set local.clash_port to the Clash mixed port first")
+        verify_clash(cfg)
     elif args.action == "status":
         print(json.dumps(gateway.api("auto-routes"), indent=2, ensure_ascii=False))
     elif args.action == "stop":

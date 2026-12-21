@@ -1,4 +1,5 @@
 """Assemble pinned upstream trees in a disposable build directory."""
+import os
 from pathlib import Path
 import shlex
 import shutil
@@ -23,8 +24,13 @@ def checkout(root, component):
     path = Path(root) / component
     run("git", "init", "-q", path)
     run("git", "fetch", "-q", "--depth=1", f"https://github.com/{repo}.git", rev, cwd=path)
-    run("git", "checkout", "-q", "--detach", rev, cwd=path)
-    run("git", "apply", ROOT / "patches" / f"{component}.patch", cwd=path)
+    # Docker COPY retains directory modes. Non-root client workers need traversal.
+    previous = os.umask(0o022)
+    try:
+        run("git", "checkout", "-q", "--detach", rev, cwd=path)
+        run("git", "apply", ROOT / "patches" / f"{component}.patch", cwd=path)
+    finally:
+        os.umask(previous)
     if component == "gateway":
         for file in (ROOT / "overlay").iterdir():
             if file.is_file():
@@ -54,14 +60,18 @@ def build_browser(path):
         ".", cwd=path)
 
 
+def build_gateway(gateway):
+    for name in ("adapters.yaml", "replacement.py"):
+        path = gateway / "app" / name
+        path.write_text(path.read_text().replace("vpnmgr/oss-vpn:latest", "mvsplit/oss-vpn:local")
+                        .replace("hagb/docker-atrust:latest", ATRUST))
+    run("docker", "build", "-t", "mvsplit/gateway:local", gateway / "app")
+
+
 def build(settings, state):
     with tempfile.TemporaryDirectory() as tmp:
         gateway = checkout(tmp, "gateway")
-        for name in ("adapters.yaml", "replacement.py"):
-            path = gateway / "app" / name
-            path.write_text(path.read_text().replace("vpnmgr/oss-vpn:latest", "mvsplit/oss-vpn:local")
-                            .replace("hagb/docker-atrust:latest", ATRUST))
-        run("docker", "build", "-t", "mvsplit/gateway:local", gateway / "app")
+        build_gateway(gateway)
         run("docker", "build", "-t", "mvsplit/oss-vpn:local", gateway / "images/oss")
         variants = {c.get("chromium", False) for c in settings["channels"]}
         if False in variants:
