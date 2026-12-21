@@ -106,12 +106,38 @@ def clash(cfg):
     return body + "\nfunction main(config, profileName) { return withMultiVpn(config); }\n"
 
 
+def panel_info(cfg):
+    """Expose only the fields needed by the Windows launcher."""
+    channels = [{"name": ch["name"], "chromium": ch.get("chromium", False)}
+                for ch in cfg["channels"]]
+    if "nested" in cfg:
+        channels.append({"name": "UniVPN", "parent": cfg["nested"]["parent"]})
+    return {"port": cfg["local"]["ui_port"], "verify": "clash_port" in cfg["local"],
+            "channels": channels}
+
+
+def select_channels(cfg, names, *, start=False):
+    if not names:
+        return cfg
+    selected = set(names)
+    unknown = selected - {ch["name"] for ch in panel_info(cfg)["channels"]}
+    if unknown:
+        raise ValueError("Unknown channel: " + ", ".join(sorted(unknown)))
+    plan = {"local": cfg["local"]}
+    if "UniVPN" in selected:
+        plan["nested"] = cfg["nested"]
+        if start:
+            selected.add(cfg["nested"]["parent"])
+    plan["channels"] = [ch for ch in cfg["channels"] if ch["name"] in selected]
+    return plan
+
+
 def prepare(cfg):
     local = STATE / "local"
     local.mkdir(parents=True, exist_ok=True)
     (STATE / "mihomo").mkdir(exist_ok=True)
     for name in ("compose.yaml", "init_nested.py"):
-        shutil.copy(ROOT / name, STATE)
+        shutil.copyfile(ROOT / name, STATE / name)
     env_file = STATE / ".env"
     if env_file.exists():
         saved = dict(line.split("=", 1) for line in env_file.read_text().splitlines())
@@ -216,13 +242,17 @@ class Gateway:
             ids[name] = item["id"]
         return ids
 
-    def up(self, cfg):
+    def up(self, cfg, names=None):
+        plan = select_channels(cfg, names, start=True)
+        # The gateway must keep every channel's routing policy even on partial starts.
         changed = prepare(cfg)
+        inner = plan.get("nested")
+        if inner:
+            (STATE / "local/nested-stopped").unlink(missing_ok=True)
         compose("up", "-d", *(["--force-recreate"] if changed else []), "app", check=True)
         print("Dashboard:", self.url, flush=True)
-        ids = self.ensure_channels(cfg)
+        ids = self.ensure_channels(plan)
         pending = dict(ids)
-        inner = cfg.get("nested")
         opened = set()
         start = time.monotonic()
         nested_start = None
@@ -240,7 +270,7 @@ class Gateway:
                     compose("up", "-d", "--pull", "never", "univpn",
                             parent="vpn-" + ids[inner["parent"]], check=True)
                     nested_start = time.monotonic()
-                elif status.get("UniVPN", {}).get("online"):
+                if status.get("UniVPN", {}).get("online"):
                     print("UniVPN online", flush=True)
                     inner = None
                 else:
@@ -255,12 +285,13 @@ class Gateway:
                         opened.add("UniVPN")
             if not pending and not inner:
                 if "clash_port" in cfg["local"]:
-                    verify_clash(cfg)
+                    verify_clash(plan)
                 return
             time.sleep(5)
         raise RuntimeError("Timed out waiting for VPNs. Check the dashboard and internal probes.")
 
     def stop(self):
+        (STATE / "local/nested-stopped").touch()
         compose("stop", "univpn", check=True)
         for item in self.api("channels"):
             if item["status"] != "stopped":
@@ -273,9 +304,12 @@ class Gateway:
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "clash", "verify", "stop"])
+    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "panel", "clash", "verify", "stop"])
     parser.add_argument("--config", type=Path, default=CONFIG)
+    parser.add_argument("--channel", action="append", help="Channel to start or verify. Repeat to select several.")
     args = parser.parse_args()
+    if args.channel and args.action not in ("up", "verify"):
+        parser.error("--channel only applies to up and verify")
     if args.action == "init":
         args.config.parent.mkdir(parents=True, exist_ok=True)
         with args.config.open("x") as f:
@@ -289,16 +323,18 @@ def main():
     gateway = Gateway(cfg["local"]["ui_port"])
     if args.action == "check":
         print(f"Valid configuration: {len(cfg['channels'])} aTrust, nested={'nested' in cfg}")
+    elif args.action == "panel":
+        print(json.dumps(panel_info(cfg)))
     elif args.action == "clash":
         print(clash(cfg), end="")
     elif args.action == "build":
         sources.build(cfg, STATE)
     elif args.action == "up":
-        gateway.up(cfg)
+        gateway.up(cfg, args.channel)
     elif args.action == "verify":
         if "clash_port" not in cfg["local"]:
             raise ValueError("Set local.clash_port to the Clash mixed port first")
-        verify_clash(cfg)
+        verify_clash(select_channels(cfg, args.channel))
     elif args.action == "status":
         print(json.dumps(gateway.api("auto-routes"), indent=2, ensure_ascii=False))
     elif args.action == "stop":

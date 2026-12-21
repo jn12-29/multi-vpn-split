@@ -29,6 +29,55 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             split.validate(self.config)
 
+    def test_panel_metadata(self):
+        self.config["nested"] = self.inner
+        self.assertEqual(split.panel_info(self.config), {
+            "port": 22810, "verify": False,
+            "channels": [{"name": "Campus", "chromium": True},
+                         {"name": "Research", "chromium": False},
+                         {"name": "UniVPN", "parent": "Campus"}],
+        })
+
+    def test_selective_start_keeps_all_policies(self):
+        self.config["nested"] = self.inner
+        self.config["local"]["clash_port"] = 7890
+        gateway = split.Gateway(22810)
+        online = {name: {"online": True} for name in ("Campus", "Research", "UniVPN")}
+        gateway.api = Mock(return_value={"channels": online})
+        gateway.ensure_channels = Mock(side_effect=lambda plan: {
+            ch["name"]: ch["name"].lower() for ch in plan["channels"]})
+        for selected, expected, nested in [
+            (["Campus"], ["Campus"], False),
+            (["Research"], ["Research"], False),
+            (["UniVPN"], ["Campus"], True),
+            (None, ["Campus", "Research"], True),
+        ]:
+            with self.subTest(selected=selected), tempfile.TemporaryDirectory() as folder, \
+                    patch("split.STATE", Path(folder)), patch("split.prepare", return_value=False) as prepare, \
+                    patch("split.compose") as compose, patch("split.verify_clash") as verify:
+                marker = Path(folder) / "local/nested-stopped"
+                marker.parent.mkdir()
+                marker.touch()
+                gateway.up(self.config, selected)
+                prepare.assert_called_once_with(self.config)
+                plan = gateway.ensure_channels.call_args.args[0]
+                self.assertEqual([ch["name"] for ch in plan["channels"]], expected)
+                self.assertEqual("nested" in plan, nested)
+                self.assertEqual(marker.exists(), not nested)
+                self.assertEqual(compose.call_count, 2 if nested else 1)
+                if nested:
+                    self.assertEqual(compose.call_args.kwargs["parent"], "vpn-campus")
+                verify.assert_called_once_with(plan)
+
+    def test_verify_nested_alone_and_reject_unknown_before_start(self):
+        with patch("split.prepare") as prepare, self.assertRaises(ValueError):
+            split.Gateway(22810).up(self.config, ["Campus", "UniVPN"])
+        prepare.assert_not_called()
+        self.config["nested"] = self.inner
+        plan = split.select_channels(self.config, ["UniVPN"])
+        self.assertEqual(plan["channels"], [])
+        self.assertEqual(plan["nested"], self.inner)
+
     def test_no_credentials(self):
         ch = self.config["channels"][0]
         ch["server"] = "https://account@vpn.campus.example"

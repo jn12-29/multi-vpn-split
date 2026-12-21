@@ -155,6 +155,8 @@ def sync():
 
 def resume_nested(dc, snapshot):
     """On gateway boot, resume the previous desktop once its parent is usable."""
+    if Path("/local/nested-stopped").exists():
+        return True
     if not any(ch["name"] == NESTED["parent"] and ch["online"] for ch in snapshot.values()):
         return False
     try:

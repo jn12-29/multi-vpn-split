@@ -77,7 +77,35 @@ python3 split.py up
 
 ## 日常使用和回退
 
-- 双击 `connect.cmd`，或执行 `python3 split.py up`。Windows 安装了带 Tk 的 Python 3 时，也可用 `pythonw.exe` 打开 `connect.pyw`，显示进度窗口并按需启动安装在默认路径的 Clash Verge。要在 Windows 登录后静默连接，可在 `shell:startup` 放入目标为 `"C:\path\to\pythonw.exe" "D:\path\to\connect.pyw" --background` 的快捷方式。需要认证或启动失败时窗口才会显示。
+### Windows 连接面板
+
+用带 Tk 的 Windows Python 3.11+ 打开 `connect.pyw`。可以把下面的命令设为桌面快捷方式的目标，路径换成本机路径。
+
+```text
+"C:\path\to\pythonw.exe" "D:\path\to\connect.pyw"
+```
+
+打开面板时只读取配置和状态。点击管理台地址可打开网页，也可复制地址或进入单个通道的登录页。点击「全部启动」或某一行的「启动」时才按需启动 Docker Desktop 和默认路径下的 Clash Verge。关闭面板不会断开已连接的通道。
+
+「在线」来自网关的隧道探测和路由信息。配置了 `local.clash_port` 时，启动会验证所选通道，也可以点「验证分流」单独检查全部通道。面板显示本次打开期间最近通过 Clash 验证的时间，通道离线后清除。失败时会展开日志。
+
+要在 Windows 登录后自动连接全部通道，在 `shell:startup` 放入同一快捷方式并在目标末尾加 ` --background`。只有需要认证或启动失败时才显示窗口。
+
+### 按需启动
+
+双击 `connect.cmd` 或在 WSL 执行 `python3 split.py up` 可以直接启动全部通道。按配置中的名称选择通道，可重复指定 `--channel`。
+
+```bash
+python3 split.py up --channel Research
+python3 split.py up --channel Campus --channel Research
+python3 split.py up --channel UniVPN
+python3 split.py verify --channel UniVPN
+```
+
+启动 UniVPN 会先启动或复用其父通道，单独验证 UniVPN 只检查内层目标。选择部分通道时会保留完整分流配置和其他已在线的通道。Docker 重启仍会按容器原有策略恢复会话。执行 `python3 split.py stop` 后，单独启动父通道不会连带恢复 UniVPN。
+
+### 更新和回退
+
 - 日常启动复用正在运行的 aTrust，正常停用后优先原地启动。除浏览器目录外，服务与设备资料也保存在通道卷内。Docker 重启后，网关等父通道可用再尝试恢复既有 UniVPN。关机后原进程、网络连接和内存不会保留，能否免登录取决于客户端及机构认证策略。
 - 更新时在项目目录执行 `git pull --ff-only`、`python3 split.py build` 和 `python3 split.py up`。更新容器镜像后，已在线的 aTrust 客户端会保留到下次重建通道。
 - 修改后缀或排除网段后再次执行 `up`。改端口或网关后重新生成 Clash 脚本。现有同名通道的地址、探测目标或类型不符时，先在管理页核对并处理旧通道。切换镜像类型前重新 `build`。

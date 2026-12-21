@@ -87,3 +87,13 @@ def test_boot_waits_for_parent_and_honors_pin_failure(monkeypatch):
     client.attrs["State"]["ExitCode"] = 0
     assert ar.resume_nested(dc, snapshot)
     client.start.assert_called_once()
+
+
+def test_explicit_stop_disables_nested_boot(monkeypatch, tmp_path):
+    marker = tmp_path / "nested-stopped"
+    marker.touch()
+    monkeypatch.setattr(ar, "Path", lambda path: marker)
+    monkeypatch.setattr(ar, "NESTED", {"parent": "Campus"})
+    dc = Mock()
+    assert ar.resume_nested(dc, {"a": {"name": "Campus", "online": True}})
+    dc.containers.get.assert_not_called()
