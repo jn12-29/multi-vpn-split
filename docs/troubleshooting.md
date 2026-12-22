@@ -2,12 +2,15 @@
 
 先在 Windows 项目目录的 PowerShell 运行 `.\install.cmd --doctor`，确认默认 WSL、Git、iproute2、Docker 和 Compose 状态。进入 WSL 后，在仓库目录运行 `python3 split.py check` 检查配置，运行 `python3 split.py status` 查看在线状态。安装未完成时可能还没有管理台。
 
+在资源管理器地址栏输入 `%LOCALAPPDATA%\VPN Hub\logs` 查看 `panel.log`。面板按本地时间记录操作和状态变化，按显示顺序用通道编号代替名称。单文件上限 512 KiB，保留两份历史文件。子进程原始输出只在当前窗口显示，分享截图前请检查敏感信息。
+
 ## 安装和启动
 
 | 现象 | 下一步 |
 | --- | --- |
 | 找不到 uv | 在 Windows 安装 uv，重新打开终端后执行 `uv --version`。仅在 WSL 安装 uv 无法启动 Windows 向导 |
 | WSL 找不到 Python 或 Docker | 用 PowerShell 执行 `wsl -l -v`，核对默认发行版和版本。在该发行版运行 `python3 --version`、`docker info` 和 `docker compose version` |
+| 等待 WSL 中的 Docker | Windows 启动器会等待约两分钟。超时后检查 Docker Desktop 的 WSL Integration 是否已对默认发行版启用 |
 | 镜像构建失败 | 从日志首个失败步骤区分 Git、镜像仓库与安装包下载。先恢复访问，再重试。UniVPN 还要核对 GUI Dockerfile 和构建目录 |
 | 快捷方式失效 | 把仓库放在固定目录，然后从该目录运行 `.\install.cmd --shortcuts`。如有同名的其他程序快捷方式，请先自行改名 |
 | UniVPN 在等待 | 按 [状态表](recovery.md) 区分父通道离线、内层网关不可达、等待认证和业务探测失败 |
@@ -17,7 +20,9 @@
 
 | 现象 | 检查 |
 | --- | --- |
-| 登录成功但显示离线 | 确认探测服务能稳定完成 SSH banner 或 TLS 握手，端口正确。用 `docker exec vpn-<id> ip -4 route show dev utun7` 检查隧道路由 |
+| 等待登录或建立隧道 | 根据隧道状态推断，无法直接读取 MFA 结果。若已登录，点「刷新」，用 `docker exec vpn-<id> ip -4 route show dev utun7` 检查隧道路由 |
+| 等待代理或内网服务恢复 | 已检测到隧道。检查探测服务的端口、SSH banner 或 TLS 握手，观察是否转为「正在同步路由」或「在线」 |
+| 刷新失败或长期停在同步路由 | 检查网关和 Mihomo 日志。升级项目后需在安装向导勾选「构建或更新镜像」并重新部署以更新网关接口 |
 | 网页能打开，客户端提示核心服务异常 | 先检查 `docker exec -u sangfor vpn-<id> test -x /usr/share/sangfor/aTrust/resources/bin/aTrustAgent`。如果权限正常，查看 `docker top vpn-<id> -eo pid,comm,stat,wchan`。进程长期处于 D 状态时，检查 WSL 内核日志中的阻塞调用，避免频繁尝试登录 |
 | IP 能用，域名失败 | 用 `curl --proxy socks5h://127.0.0.1:22811 --noproxy "" -I https://portal.campus.example/` 对照。确认后缀、客户端 DNS 地址 `198.18.255.1` 和 `dnsproxyAccess.log` 格式。不要公开日志原文 |
 | 机构公网子域失败 | 开启 Clash 脚本后，在网关容器中运行 `docker exec mvsplit-app-1 python -c "import socket; socket.create_connection(('host.docker.internal',22812),3).close()"`。检查 Docker Desktop 能否访问 Windows 回环监听。端口不通时保留原脚本，先排查 Docker 网络 |

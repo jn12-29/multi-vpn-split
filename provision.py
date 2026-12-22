@@ -5,6 +5,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 
 import split
@@ -28,6 +29,20 @@ def docker(*args):
     return result.stdout.strip() if result.returncode == 0 else ""
 
 
+def wait_docker():
+    print("Waiting for Docker in WSL...", flush=True)
+    deadline = time.monotonic() + 120
+    while time.monotonic() < deadline:
+        try:
+            if docker("info", "--format", "{{.OSType}}") == "linux" and docker("compose", "version", "--short"):
+                print("WSL Docker ready", flush=True)
+                return
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+        time.sleep(2)
+    raise ValueError("WSL Docker unavailable. Check Docker Desktop WSL integration and Docker Compose.")
+
+
 def diagnostics():
     checks = {"python": sys.version.split()[0]}
     for name in ("git", "ip", "docker"):
@@ -43,7 +58,9 @@ def diagnostics():
 def main():
     os.umask(0o077)
     action = sys.argv[1]
-    if action == "diagnose":
+    if action == "wait-docker":
+        wait_docker()
+    elif action == "diagnose":
         print(json.dumps(diagnostics()))
     elif action == "read":
         if sys.stdout.isatty():

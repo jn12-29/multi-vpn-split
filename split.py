@@ -224,8 +224,9 @@ def verify_clash(cfg):
 
 
 class Gateway:
-    def __init__(self, port):
+    def __init__(self, port, *, open_browser=True):
         self.url = f"http://127.0.0.1:{port}"
+        self.open_browser = open_browser
 
     def api(self, path, body=None, timeout=120):
         data = json.dumps(body).encode() if body is not None else None
@@ -244,8 +245,8 @@ class Gateway:
     def login(self, path):
         url = self.url + path
         print("Sign in:", url, flush=True)
-        if shutil.which("explorer.exe"):
-            subprocess.Popen(["explorer.exe", url])
+        if self.open_browser and shutil.which("rundll32.exe"):
+            subprocess.run(["rundll32.exe", "url.dll,FileProtocolHandler", url], check=False)
 
     def ensure_channels(self, cfg, current=None):
         if current is None:
@@ -301,14 +302,16 @@ class Gateway:
         start = time.monotonic()
         nested_start = None
         last_state = None
+        snapshot = self.api("auto-routes/refresh", {})
         while time.monotonic() - start < 600:
-            snapshot = self.api("auto-routes")
             status = snapshot["channels"]
             for name, cid in list(pending.items()):
-                if status.get(name, {}).get("online"):
+                item = status.get(name, {})
+                if item.get("online"):
                     print(name, "online", flush=True)
                     del pending[name]
-                elif name not in opened and time.monotonic() - start > 35:
+                elif (item.get("phase") == "waiting_login" and name not in opened
+                      and time.monotonic() - start > 35):
                     self.login(f"/channel.html?id={cid}#login")
                     opened.add(name)
             if inner and status.get(inner["parent"], {}).get("online"):
@@ -334,7 +337,8 @@ class Gateway:
                         raise RuntimeError("The saved UniVPN account belongs to another gateway.")
                     if not automatic and state.startswith("exited"):
                         raise RuntimeError("UniVPN startup failed. Check the parent and container logs.")
-                    if (state.startswith("running") and "UniVPN" not in opened
+                    if (state.startswith("running") and status.get("UniVPN", {}).get("desktop")
+                            and "UniVPN" not in opened
                             and phase not in ("probe_failed", "gateway_unreachable", "reconnecting")
                             and time.monotonic() - nested_start > 35):
                         self.login("/local/univpn")
@@ -343,7 +347,8 @@ class Gateway:
                 if "clash_port" in cfg["local"]:
                     verify_clash(plan)
                 return
-            time.sleep(5)
+            time.sleep(3)
+            snapshot = self.api("auto-routes")
         raise RuntimeError("Timed out waiting for VPNs. Check the dashboard and internal probes.")
 
     def stop(self, cfg, names=None):
@@ -370,6 +375,7 @@ def main():
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--channel", action="append", help="Channel to start, stop or verify. Repeat as needed.")
     parser.add_argument("--resume", action="store_true", help="Leave explicitly stopped channels off at sign-in.")
+    parser.add_argument("--no-browser", action="store_true", help="Print login links for the caller to open.")
     args = parser.parse_args()
     if args.channel and args.action not in ("up", "stop", "verify"):
         parser.error("--channel only applies to up, stop and verify")
@@ -385,7 +391,7 @@ def main():
         return sources.test()
     cfg = tomllib.loads(args.config.read_text())
     validate(cfg, live=args.action == "up")
-    gateway = Gateway(cfg["local"]["ui_port"])
+    gateway = Gateway(cfg["local"]["ui_port"], open_browser=not args.no_browser)
     if args.action == "check":
         print(f"Valid configuration: {len(cfg['channels'])} aTrust, nested={'nested' in cfg}")
     elif args.action == "panel":

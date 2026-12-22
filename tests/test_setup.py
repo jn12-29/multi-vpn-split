@@ -88,6 +88,48 @@ class ShellTests(unittest.TestCase):
         self.folders = {key: Path(tmp.name) / "VPN Hub 测试" / key for key in setup.FOLDERS}
         self.links = setup.Shortcuts(self.folders)
 
+    def test_panel_refresh_browser_and_private_log(self):
+        import runpy
+        import tkinter as tk
+        import time
+        Panel = runpy.run_path(str(setup.ROOT / "connect.pyw"))["Panel"]
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        with patch.dict(os.environ, LOCALAPPDATA=str(self.folders["Programs"])), \
+                patch.object(Panel, "worker") as worker, patch("webbrowser.open") as browser, \
+                patch.object(root, "deiconify"), patch.object(root, "after"):
+            panel = Panel(root)
+            panel.populate(dict(port=22810, verify=True, channels=[dict(name="PrivateSite"), dict(name="UniVPN")]))
+            row = dict(id="private-id", phase="checking_proxy", networks=1, online=False)
+            data = dict(updated=time.time(), channels={"PrivateSite": row, "UniVPN": dict(id="univpn")})
+            panel.refresh.invoke()
+            panel.render(data)
+            worker.assert_called_with(panel.read_status, True)
+            with patch.object(panel.gateway, "api", return_value=data) as api:
+                panel.read_status(True)
+                api.assert_called_once_with("auto-routes/refresh", {})
+                panel.dispatch()
+            self.assertEqual(panel.refresh["state"], "normal")
+            self.assertIn("检查代理", panel.rows["PrivateSite"][0]["text"])
+            self.assertEqual(panel.rows["UniVPN"][2]["state"], "disabled")
+            url = panel.url + "channel.html?id=private-id#login"
+            panel.progress("Sign in: " + url)
+            panel.progress("Sign in: " + url)
+            panel.progress("Sign in: https://example.invalid/")
+            browser.assert_called_once_with(url)
+            panel.progress("PrivateSite verified via Clash")
+            row.update(online=True, phase="online")
+            panel.render(data)
+            self.assertIn("Clash 已验证", panel.rows["PrivateSite"][0]["text"])
+            panel.progress("internal.example\npassword=secret")
+            for line in panel.log.get("1.0", "end-1c").splitlines():
+                self.assertRegex(line, r"^\d\d:\d\d:\d\d  ")
+            disk = (self.folders["Programs"] / "VPN Hub/logs/panel.log").read_text(encoding="utf-8")
+            self.assertIn("通道 1 · Clash 已验证", disk)
+            for private in ("PrivateSite", "private-id", "http", "internal.example", "secret"):
+                self.assertNotIn(private, disk)
+
     def test_install_repair_uninstall_in_sandbox(self):
         self.links.apply({"Programs"})
         self.assertEqual(self.links.inspect(), {"Programs"})

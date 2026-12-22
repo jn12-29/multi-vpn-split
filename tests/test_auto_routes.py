@@ -9,6 +9,9 @@ import domain_policy
 
 @pytest.fixture(autouse=True)
 def configured(monkeypatch):
+    monkeypatch.setattr(ar, "progress", {})
+    monkeypatch.setattr(ar, "published", {})
+    monkeypatch.setattr(ar, "desktop_ready", False)
     monkeypatch.setattr(ar, "SUFFIXES", {"Campus": "campus.example", "Research": "research.example"})
     monkeypatch.setattr(ar, "NESTED", {"interface": "cnem_vnic"})
     monkeypatch.setattr(ar, "SETTINGS", {"local": {"return_port": 22812}})
@@ -57,6 +60,60 @@ def test_offline_channel_keeps_destinations_protected():
     assert address["channel_id"] is None
 
 
+def test_login_to_route_confirmation(monkeypatch, tmp_path):
+    import channel_state
+    import manager
+    monkeypatch.setattr(ar, "NESTED", None)
+    monkeypatch.setattr(ar, "current", {})
+    monkeypatch.setattr(ar, "updated", 0)
+    monkeypatch.setattr(ar, "fast_until", 0)
+    monkeypatch.setattr(ar, "STATE", tmp_path / "routes.json")
+    monkeypatch.setattr(ar.store, "list_channels", lambda: [dict(name="Campus", routing_enabled=True, id="a")])
+    monkeypatch.setattr(ar, "protected_networks", lambda dc: [])
+    routes = Mock(return_value=[])
+    monkeypatch.setattr(ar, "read_routes", routes)
+    sample = Mock(return_value={"status": "running", "connected": False})
+    monkeypatch.setattr(channel_state, "sample", sample)
+    rebuild = Mock(return_value=204)
+    monkeypatch.setattr(manager, "rebuild", rebuild)
+
+    def row():
+        return ar.status()["channels"]["Campus"]
+
+    ar.sync()
+    assert row()["phase"] == "waiting_login"
+    assert ar.fast_until > ar.time.monotonic()
+    routes.return_value = ["192.0.2.0/24"]
+    ar.sync()
+    sample.assert_called_with("a", fresh=True)
+    assert row()["phase"] == "recovering_proxy"
+    assert rebuild.call_count == 1
+    sample.return_value = {"status": "logged_in", "connected": True}
+
+    def reject():
+        assert row()["phase"] == "syncing_routes"
+        assert not row()["online"]
+        return 503
+
+    rebuild.side_effect = reject
+    with pytest.raises(RuntimeError):
+        ar.sync()
+    assert not row()["online"]
+    assert not ar.current["a"]["online"]
+    rebuild.side_effect = None
+    ar.sync()
+    assert row()["phase"] == "online" and row()["networks"] == 1
+    ar.sync()
+    sample.assert_called_with("a", fresh=False)
+    ar.sync(force=True)
+    sample.assert_called_with("a", fresh=True)
+    assert rebuild.call_count == 3
+    routes.return_value = []
+    ar.sync()
+    assert not row()["online"] and row()["networks"] == 1
+    assert ar.additions(ar.current)[1]["channel_id"] is None
+
+
 def test_nested_requires_parent_and_probe(monkeypatch):
     import channel_state
     import manager
@@ -68,9 +125,14 @@ def test_nested_requires_parent_and_probe(monkeypatch):
     campus = dict(name="Campus", routing_enabled=True, id="a")
     assert not ar.discover(None, [], {})[ar.INNER]["online"]
     monkeypatch.setattr(manager, "_probe_once", lambda ch: (False, None))
-    assert not ar.discover(None, [campus], {})[ar.INNER]["online"]
+    dc = Mock()
+    dc.containers.get.return_value.ports = {}
+    assert not ar.discover(dc, [campus], {})[ar.INNER]["online"]
+    assert not ar.desktop_ready
     monkeypatch.setattr(manager, "_probe_once", lambda ch: (ch["id"] == "univpn", 1))
-    assert ar.discover(None, [campus], {})[ar.INNER]["online"]
+    dc.containers.get.return_value.ports = {"6901/tcp": [{}]}
+    assert ar.discover(dc, [campus], {})[ar.INNER]["online"]
+    assert ar.desktop_ready
 
 
 @pytest.fixture

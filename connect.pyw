@@ -1,6 +1,9 @@
 """VPN Hub, the Windows control panel for Multi VPN Split."""
 import ctypes
+from http.client import HTTPException
 import json
+import logging
+from logging.handlers import RotatingFileHandler
 import os
 from pathlib import Path
 import queue
@@ -18,6 +21,19 @@ ASSETS = ROOT / "assets"
 BG, CARD, BORDER = "#f2f5fa", "#ffffff", "#dbe3ee"
 INK, MUTED, BLUE, GREEN, RED = "#142944", "#536983", "#185bd1", "#087354", "#af3425"
 FONT = "Microsoft YaHei UI"
+PHASES = {
+    "waiting_login": "等待登录或建立隧道", "checking_proxy": "隧道已建立，检查代理",
+    "recovering_proxy": "等待代理或内网服务恢复", "syncing_routes": "正在同步路由",
+    "online": "在线", "offline": "未连接", "unknown": "状态未知",
+}
+MESSAGES = {
+    "Waiting for Docker in WSL...": "等待 WSL 中的 Docker 引擎和 Compose…",
+    "WSL Docker ready": "WSL 中的 Docker 已就绪",
+    "WSL Docker unavailable. Check Docker Desktop WSL integration and Docker Compose.":
+        "WSL 中的 Docker 未就绪，请检查 Docker Desktop 的 WSL 集成和 Compose",
+    "Timed out waiting for VPNs. Check the dashboard and internal probes.":
+        "等待连接超时，请检查登录状态和内网探测服务",
+}
 RECOVERY = {
     "waiting_parent": "等待上级通道", "stopped": "已主动停止", "starting": "等待连接",
     "reconnecting": "等待隧道恢复", "login_required": "请检查登录",
@@ -26,6 +42,20 @@ RECOVERY = {
     "gateway_unreachable": "网关不可达", "start_failed": "容器启动失败",
     "not_created": "尚未部署", "unavailable": "容器不可用", "disabled": "自动恢复已关闭",
 }
+
+
+def panel_logger():
+    logger = logging.Logger("vpn-hub")
+    folder = Path(os.environ["LOCALAPPDATA"]) / APP_NAME / "logs"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        handler = RotatingFileHandler(folder / "panel.log", maxBytes=512 * 1024, backupCount=2,
+                                      encoding="utf-8")
+    except OSError:
+        handler = logging.NullHandler()
+    handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s", "%Y-%m-%d %H:%M:%S"))
+    logger.addHandler(handler)
+    return logger
 
 
 def wsl(action, name=None):
@@ -70,9 +100,16 @@ class Panel:
         root.resizable(True, False)
         self.events = queue.Queue()
         self.rows = {}
+        self.phases = {}
+        self.opened = set()
+        self.selected = None
+        self.logger = panel_logger()
+        root.bind("<Destroy>", self.close_log, add="+")
         self.verified = {}
         self.closed = False
         self.polling = False
+        self.refresh_pending = False
+        self.busy = False
         self.gateway = None
         top = tk.Frame(root, bg=BG)
         top.pack(fill="x")
@@ -105,13 +142,16 @@ class Panel:
         self.message.pack(side="left", fill="x", expand=True)
         self.details = button(footer, "展开日志", self.toggle_log, link=True)
         self.details.pack(side="right")
-        button(footer, "刷新", self.poll, link=True).pack(side="right")
+        self.refresh = button(footer, "刷新", self.request_refresh, link=True)
+        self.refresh.config(state="disabled")
+        self.refresh.pack(side="right")
         self.log = tk.Text(root, height=9, width=60, wrap="word", relief="flat", padx=10, pady=8,
                            bg="#182941", fg="#e2ecfc", font=("Consolas", 10), state="disabled")
         bottom = tk.Frame(root, bg=BG)
         bottom.pack(side="bottom", fill="x")
         label(bottom, "关闭窗口不会断开已连接的通道", MUTED, 9).pack(side="left")
         button(bottom, "安装与管理", lambda: os.startfile(ROOT / "install.cmd"), link=True).pack(side="right")
+        self.record("面板已打开")
         self.worker(self.load)
         self.dispatch()
         self.timer()
@@ -167,6 +207,7 @@ class Panel:
             start.grid(row=0, column=3, rowspan=2)
             self.rows[name] = (status, routes, login, start)
         self.start.config(state="normal")
+        self.refresh.config(state="normal")
         self.root.update_idletasks()
         self.root.minsize(self.root.winfo_reqwidth(), 1)
         if self.background:
@@ -183,28 +224,45 @@ class Panel:
 
     def timer(self):
         self.poll()
-        self.root.after(6000, self.timer)
+        self.root.after(2000 if self.busy else 4000, self.timer)
+
+    def request_refresh(self):
+        self.refresh.config(text="探测中…", state="disabled")
+        self.refresh_pending = True
+        self.record("重新探测通道并同步路由")
+        self.poll()
 
     def poll(self):
         if self.gateway and not self.polling:
             self.polling = True
-            self.worker(self.read_status)
+            force = self.refresh_pending
+            self.refresh_pending = False
+            self.worker(self.read_status, force)
 
-    def read_status(self):
+    def read_status(self, force):
         try:
-            data = self.gateway.api("auto-routes", timeout=2)
-        except (OSError, ValueError):
+            data = (self.gateway.api("auto-routes/refresh", {}) if force
+                    else self.gateway.api("auto-routes", timeout=2))
+        except (OSError, ValueError, HTTPException):
             data = None
-        self.events.put((self.render, data))
+        self.events.put((self.render, data, force))
 
-    def render(self, data):
+    def render(self, data, force=False):
         self.polling = False
+        if self.refresh_pending:
+            self.poll()
+            return
+        if force:
+            self.refresh.config(text="刷新", state="normal")
+            self.record("探测与路由同步完成" if data else "刷新失败，请检查管理台和网关版本")
         fresh = data and time.time() - data["updated"] < 90
         count = 0
         recovery = data.get("recovery", {}) if fresh else {}
         for name, (status, routes, login, _) in self.rows.items():
             item = data["channels"].get(name, {}) if data else {}
+            phase = item.get("phase", "offline") if fresh else "unknown"
             if fresh and item.get("online"):
+                phase = "online"
                 count += 1
                 state = "●  在线"
                 detail = f"{item['networks']} 条路由"
@@ -215,36 +273,58 @@ class Panel:
                 routes.config(text=detail)
             else:
                 self.verified.pop(name, None)
-                status.config(text="●  未连接" if fresh else "●  状态未知", fg=MUTED)
                 routes.config(text="")
-                phase = recovery.get("state") if name == "UniVPN" else None
-                if phase in RECOVERY:
-                    warning = phase in ("certificate_changed", "profile_changed", "login_required")
-                    status.config(text="●  " + RECOVERY[phase], fg=RED if warning else MUTED)
-                    if phase in ("gateway_unreachable", "start_failed"):
-                        due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
-                        routes.config(text=due + " 重试")
-            if item.get("id"):
+                if name == "UniVPN" and recovery.get("state") in RECOVERY:
+                    phase = recovery["state"]
+                warning = phase in ("certificate_changed", "profile_changed", "login_required")
+                status.config(text="●  " + self.phase_label(phase), fg=RED if warning else MUTED)
+                if phase in ("gateway_unreachable", "start_failed"):
+                    due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
+                    routes.config(text=due + " 重试")
+            if self.phases.get(name) != phase:
+                self.phases[name] = phase
+                self.record(self.phase_label(phase), name)
+            if item.get("id") and (name != "UniVPN" or item.get("desktop")):
                 path = "local/univpn" if name == "UniVPN" else f"channel.html?id={item['id']}#login"
-                login.config(state="normal", command=lambda p=path: webbrowser.open(self.url + p))
+                login.config(state="normal", command=lambda p=path: self.open_login(self.url + p))
             else:
                 login.config(state="disabled")
         summary = f"{count} / {len(self.rows)} 在线" if fresh else "等待路由更新" if data else "管理台未就绪"
         self.summary.config(text=summary, fg=GREEN if count == len(self.rows) else MUTED)
+        if self.busy and self.action == "up":
+            phases = [phase for name, phase in self.phases.items() if not self.selected or name == self.selected]
+            for phase in ("syncing_routes", "checking_proxy", "recovering_proxy", "waiting_login"):
+                if phase in phases:
+                    self.message.config(text=self.phase_label(phase), fg=BLUE)
+                    break
+
+    def open_login(self, url):
+        if webbrowser.open(url):
+            self.opened.add(url)
+        else:
+            self.record("无法打开默认浏览器，请从管理台登录")
+
+    @staticmethod
+    def phase_label(phase):
+        return PHASES.get(phase, RECOVERY.get(phase, "状态未知"))
 
     def set_busy(self, busy):
+        self.busy = busy
         for control in [self.start, self.check, *(row[3] for row in self.rows.values())]:
             control.config(state="disabled" if busy or not self.gateway else "normal")
 
     def run(self, action, name=None):
         self.set_busy(True)
+        self.action = action
+        self.selected = name
+        self.opened.clear()
         if name:
             self.verified.pop(name, None)
         else:
             self.verified.clear()
         title = ("正在启动 " if action == "up" else "正在验证 ") + (name or "全部通道")
         self.message.config(text=title, fg=BLUE)
-        self.append_log(time.strftime("%H:%M:%S  ") + title)
+        self.record("正在启动" if action == "up" else "正在验证分流", name)
         self.worker(self.execute, action, name)
 
     def execute(self, action, name):
@@ -252,6 +332,8 @@ class Panel:
             prepare_windows()
             self.stream(["cmd.exe", "/d", "/c", "connect.cmd", "--prepare"])
         args = wsl(action, name)
+        if action == "up":
+            args.append("--no-browser")
         if self.background:
             args.append("--resume")
         self.stream(args)
@@ -268,20 +350,33 @@ class Panel:
                 raise subprocess.CalledProcessError(proc.returncode, args)
 
     def progress(self, line):
-        self.append_log(line)
-        if line.startswith("UniVPN recovery:"):
+        if line in MESSAGES:
+            self.record(MESSAGES[line])
+            self.message.config(text=MESSAGES[line], fg=BLUE)
+        elif line.startswith("UniVPN recovery:"):
             state = line.split()[-1]
             if state in RECOVERY:
                 self.message.config(text="UniVPN · " + RECOVERY[state], fg=BLUE)
-        if line.startswith("Sign in:"):
+                self.record(RECOVERY[state], "UniVPN")
+        elif line.startswith("Sign in:"):
             self.root.deiconify()
+            url = line.removeprefix("Sign in:").strip()
+            if url.startswith(self.url) and url not in self.opened:
+                self.open_login(url)
+            self.record("请在浏览器完成认证")
             self.message.config(text="请在浏览器完成认证，也可点击对应的登录按钮", fg=BLUE)
+        elif line.startswith("Dashboard:"):
+            self.record("等待管理台和通道就绪")
         elif line.endswith(" verified via Clash"):
             name = line.removesuffix(" verified via Clash")
             self.verified[name] = time.strftime("%H:%M:%S")
+            self.record("Clash 已验证", name)
             self.message.config(text=name + " 已通过 Clash 验证", fg=GREEN)
+        elif not line.endswith(" online"):
+            self.append_log(line)
 
     def done(self):
+        self.record("操作完成")
         if self.background:
             self.closed = True
             self.root.destroy()
@@ -291,6 +386,7 @@ class Panel:
         self.poll()
 
     def failed(self, error):
+        self.record("操作未完成")
         self.background = False
         self.set_busy(False)
         self.root.deiconify()
@@ -307,9 +403,21 @@ class Panel:
             self.log.pack(fill="x", pady=(8, 0))
             self.details.config(text="收起日志")
 
+    def close_log(self, event):
+        if event.widget is self.root:
+            for handler in self.logger.handlers:
+                handler.close()
+
+    def record(self, message, name=None):
+        # Only fixed UI messages and channel ordinals may reach disk.
+        channel = f"通道 {list(self.rows).index(name) + 1} · " if name in self.rows else ""
+        self.logger.info("%s%s", channel, message)
+        self.append_log(f"{name} · {message}" if name else message)
+
     def append_log(self, text):
         self.log.config(state="normal")
-        self.log.insert("end", text + "\n")
+        for line in text.splitlines():
+            self.log.insert("end", time.strftime("%H:%M:%S  ") + line + "\n")
         self.log.see("end")
         self.log.config(state="disabled")
 

@@ -6,6 +6,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 import init_nested
+import provision
 import split
 
 
@@ -14,6 +15,37 @@ class SettingsTests(unittest.TestCase):
         example = (split.ROOT / "settings.example.toml").read_text()
         self.config = tomllib.loads(example.split("# [nested]")[0])
         self.inner = tomllib.loads("[nested]" + example.split("# [nested]")[1].replace("\n# ", "\n"))["nested"]
+
+    def test_wait_for_wsl_docker_and_compose(self):
+        with patch.object(provision, "docker", side_effect=[
+                FileNotFoundError(), "", "linux", "", "linux", "2.0"]) as docker, \
+                patch("provision.time.sleep") as sleep:
+            provision.wait_docker()
+            self.assertEqual(sleep.call_count, 3)
+            docker.assert_called_with("compose", "version", "--short")
+        with patch("provision.time.monotonic", side_effect=[0, 121]), \
+                self.assertRaisesRegex(ValueError, "WSL integration"):
+            provision.wait_docker()
+
+    def test_login_opens_windows_url_protocol(self):
+        gateway = split.Gateway(22810)
+        with patch("split.shutil.which", return_value=True), patch("split.subprocess.run") as run:
+            gateway.login("/channel.html?id=abc#login")
+            run.assert_called_once_with(["rundll32.exe", "url.dll,FileProtocolHandler",
+                                         gateway.url + "/channel.html?id=abc#login"], check=False)
+
+    def test_do_not_reopen_login_during_proxy_recovery(self):
+        gateway = split.Gateway(22810)
+        gateway.ensure_channels = Mock(return_value={"Research": "r"})
+        gateway.api = Mock(side_effect=[{"channels": {"Research": row}} for row in (
+            {"phase": "recovering_proxy"}, {"phase": "syncing_routes"}, {"online": True})])
+        with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), \
+                patch("split.prepare", return_value=False), patch("split.compose"), \
+                patch("split.time.sleep"), patch("split.time.monotonic", side_effect=[0, 42, 46, 50]), \
+                patch.object(gateway, "login") as login:
+            gateway.up(self.config, ["Research"])
+            login.assert_not_called()
+            self.assertEqual(gateway.api.call_args_list[0].args, ("auto-routes/refresh", {}))
 
     def test_example_and_clash_output(self):
         split.validate(self.config)
