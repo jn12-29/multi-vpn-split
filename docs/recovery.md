@@ -1,4 +1,29 @@
-# UniVPN 自动恢复
+# 断线、唤醒与 UniVPN 自动恢复
+
+网关根据实际隧道和内网探测判断在线状态。aTrust 掉线后，固定 IP 和域名也受离线拒绝规则约束。父通道的 HTTP 代理拒绝新的下级连接，桌面和登录会话保留。父通道重新通过探测后才开放代理。UniVPN 直连网关和经默认路由外出的路径受容器内路由策略限制。
+
+监控循环发现时间跳变时会重新检查出口限制、清除域名分类缓存、强制探测通道并重新判断依赖。VPN Hub 窗口打开时还监听 Windows 唤醒事件，更新 WSL 直连网段并发起刷新。关闭窗口后仍有容器侧监控。支持联网待机的电脑可能全程运行，未出现时间跳变时网关继续常规检查。用户主动停止的通道保持停用。机构撤销会话或要求 MFA 时仍需登录。
+
+## 资源保护
+
+在 WSL 的 `~/.config/multi-vpn-split/settings.toml` 中调整以下默认值。保存后重新启动通道。升级旧版本时需先通过安装向导更新网关镜像。限制分别作用于每个托管的 VPN 客户端容器，不更改整个 WSL 的资源设置。
+
+| `[protection]` 字段 | 默认值 | 作用 |
+| --- | ---: | --- |
+| `pids_limit` | 1024 | 进程和线程总数上限 |
+| `memory_mb` | 3072 | 内存上限，单位 MiB。内存加交换空间上限为两倍 |
+| `cpus` | 2 | CPU 配额，可用小数 |
+| `dante_max` | 160 | Dante 进程数达到该值时熔断 |
+| `dante_growth` | 60 | 相邻两次采样间增加的进程数达到该值时熔断 |
+| `sample_seconds` | 5 | 独立于连通性探测的采样间隔 |
+| `cooldown_seconds` | 60 | 熔断后暂停分流的时间 |
+| `resume_gap_seconds` | 15 | 两次采样间隔达到该值时按唤醒处理 |
+
+配置应满足 `dante_growth <= dante_max < pids_limit` 和 `sample_seconds < resume_gap_seconds`。Chromium 和 VPN 客户端也会消耗线程与内存。可用 `docker stats --no-stream` 检查日常占用后再降低上限。
+
+熔断时网关隔离异常通道并终止 Dante 进程，保留 VPN 客户端。aTrust 的代理在冷却后重新启动，UniVPN 由镜像内 supervisord 管理代理。只有探测通过后才重新放行流量。面板显示「代理负载过高，暂时隔离」时可在网关日志中搜索 `Dante circuit`。
+
+## 嵌套客户端重连
 
 已配置 `[nested]` 时，管理容器负责恢复现有的 UniVPN。首次部署、父通道 ID 改变后重新绑定，以及主动停用后的再启用，都使用 `python3 split.py up --channel UniVPN`。关闭桌面面板不影响网关巡检。当前支持一个 UniVPN 和任意一个已配置的 aTrust 父通道。
 

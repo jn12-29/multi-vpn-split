@@ -144,7 +144,7 @@ def configuration(original):
 def serialize(original, cfg):
     split.validate(cfg, live=True)
     doc = tomlkit.parse(original)
-    for section in ("local", "channels", "nested", "recovery"):
+    for section in ("local", "channels", "nested", "recovery", "protection"):
         if section not in cfg:
             doc.pop(section, None)
         elif doc.get(section) != cfg[section]:

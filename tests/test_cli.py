@@ -136,6 +136,16 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(split.channel_names(gateway.ensure_channels.call_args.args[0]), {"Research"})
             compose.assert_called_once_with("up", "-d", "app", check=True)
 
+    def test_protection_options(self):
+        for key, value in [("pids_limit", 160), ("memory_mb", 0), ("cpus", False),
+                           ("dante_growth", 200), ("resume_gap_seconds", 5), ("unknown", True)]:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                split.validate(self.config | {"protection": {key: value}})
+        options = split.limits.options({"cpus": 1.5, "memory_mb": 1024})
+        caps = split.limits.resources(options)
+        self.assertEqual(caps["cpu_quota"], 150000)
+        self.assertEqual(caps["mem_limit"], 1024**3)
+
     def test_recovery_options(self):
         for key, value in [("enabled", 1), ("retry_intervals", []), ("retry_intervals", [30, 5]),
                            ("check_interval", 0), ("login_timeout", False), ("unknown", True)]:

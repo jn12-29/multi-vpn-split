@@ -12,6 +12,8 @@ import docker
 import yaml
 
 import store
+import limits
+from protection import Monitor
 from recovery import Recovery
 from ruleutil import normalize_stored_rule
 
@@ -19,6 +21,8 @@ ENABLED = os.getenv("AUTO_ROUTES") == "1"
 SETTINGS = json.loads(Path("/local/settings.json").read_text()) if ENABLED else {}
 SUFFIXES = {ch["name"]: ch["suffix"] for ch in SETTINGS.get("channels", [])}
 NESTED = SETTINGS.get("nested")
+OPTIONS = limits.options(SETTINGS.get("protection", {}))
+monitor = Monitor(OPTIONS, NESTED) if ENABLED else None
 recovery = Recovery(NESTED, SETTINGS.get("recovery", {})) if NESTED else None
 INNER = "univpn"
 CLASSIFIER = "domain-policy"
@@ -112,10 +116,15 @@ def discover(dc, channels, previous, *, force=False):
         recovering = bool(routes) and not old.get("online")
         if recovering:
             progress[cid] = (ch["name"], "checking_proxy")
-        status = channel_state.sample(cid, fresh=force or recovering)
-        live = bool(status and status["connected"] and routes)
-        if not status or status.get("status") in ("stopped", "down", "error"):
+        guarded = not monitor or monitor.available(cid)
+        status = channel_state.sample(cid, fresh=force or recovering) if routes and guarded else None
+        live = bool(status and status["connected"] and (not monitor or monitor.available(cid)))
+        if NESTED and ch["name"] == NESTED["parent"] and monitor:
+            monitor.parent_status(dc, cid, live)
+        if (status or ch).get("status") in ("stopped", "down", "error"):
             phase = "unavailable"
+        elif not guarded:
+            phase = "cooldown" if cid in monitor.samples else "guard_pending"
         elif live:
             phase = "syncing_routes" if routes != old.get("routes") or recovering else "online"
         elif routes:
@@ -133,7 +142,8 @@ def discover(dc, channels, previous, *, force=False):
         except docker.errors.NotFound:
             desktop_ready = False
         routes = read_routes(dc, "mvsplit-univpn-1", NESTED["interface"]) if parent else []
-        online = bool(routes) and manager._probe_once(dict(id=INNER, probe_url=NESTED["probe"]))[0]
+        online = bool(routes) and (not monitor or monitor.available(INNER)) and manager._probe_once(
+            dict(id=INNER, probe_url=NESTED["probe"]))[0]
         snapshot[INNER] = dict(name="UniVPN", online=online, tunnel=bool(routes),
                                routes=routes or previous.get(INNER, {}).get("routes", []))
     # Keep offline destinations on the original VPN, never on a public proxy.
@@ -161,8 +171,19 @@ def additions(snapshot):
     return result
 
 
+def merge_rules(rules, snapshot, channels):
+    """Never let a stored route re-enable an offline or ambiguous destination."""
+    generated = additions(snapshot)
+    blocked = [r for r in generated if r["channel_id"] is None]
+    active = [r for r in generated if r["channel_id"] is not None]
+    managed = {ch["id"] for ch in channels if ch.get("name") in SUFFIXES}
+    offline = {cid for cid in managed | snapshot.keys() if not snapshot.get(cid, {}).get("online")}
+    fixed = [dict(r, channel_id=None) if r["channel_id"] in offline else r for r in rules]
+    return blocked + fixed + active
+
+
 def payload():
-    rules = store.effective_rules() + additions(published)
+    rules = merge_rules(store.effective_rules(), published, store.list_channels())
     lines = {}
     for r in rules:
         rule = normalize_stored_rule(r["kind"], r["pattern"])
@@ -218,20 +239,60 @@ def status():
             row["online"] = False
     if "UniVPN" in result["channels"]:
         result["channels"]["UniVPN"]["desktop"] = desktop_ready
+    if monitor:
+        for row in result["channels"].values():
+            sample = monitor.samples.get(row["id"])
+            if sample and sample.until:
+                row.update(online=False, phase="cooldown",
+                           retry_in=max(0, int(sample.until - time.monotonic())))
     if recovery:
         result["recovery"] = recovery.status
     return result
 
 
+async def supervise(wake):
+    import manager
+    previous = None
+    while True:
+        now = time.time()
+        resume = previous is not None and (now - previous >= OPTIONS["resume_gap_seconds"] or now < previous)
+        if resume:
+            log.warning("Clock gap detected, rechecking VPN network and tunnels")
+        try:
+            channels = [ch for ch in store.list_channels() if ch["name"] in SUFFIXES]
+            if await asyncio.to_thread(monitor.scan, manager.dc, channels, resume) or resume or previous is None:
+                wake.set()
+            previous = now
+        except Exception:
+            log.exception("VPN monitor failed")
+        await asyncio.sleep(OPTIONS["sample_seconds"])
+
+
 async def watch():
+    wake = asyncio.Event()
+    async with asyncio.TaskGroup() as tasks:
+        tasks.create_task(supervise(wake))
+        await wake.wait()
+        await reconcile(wake)
+
+
+async def reconcile(wake):
     import manager
     check_at = 0
     while True:
         delay = 20
+        force = wake.is_set()
+        wake.clear()
         try:
-            await asyncio.to_thread(sync)
-            if recovery:
-                if time.monotonic() >= check_at:
+            if force:
+                import domain_policy
+                domain_policy.resolve.cache_clear()
+                accelerate()
+                check_at = 0
+            await asyncio.to_thread(sync, force)
+            if recovery and (INNER not in monitor.samples or monitor.available(INNER)):
+                restored = published[INNER]["online"] and recovery.status["state"] != "online"
+                if time.monotonic() >= check_at or restored:
                     await asyncio.to_thread(recovery.tick, manager.dc, published)
                     now = time.monotonic()
                     check_at = now + recovery.options["check_interval"]
@@ -241,8 +302,11 @@ async def watch():
         except Exception:
             log.exception("Route refresh or nested recovery failed")
         deadline = time.monotonic() + delay
-        while delay > 0:
-            await asyncio.sleep(min(delay, 4))
+        while delay > 0 and not wake.is_set():
+            try:
+                await asyncio.wait_for(wake.wait(), min(delay, 4))
+            except TimeoutError:
+                pass
             if time.monotonic() < fast_until and any(not c["online"] for c in published.values()):
                 break
             delay = deadline - time.monotonic()

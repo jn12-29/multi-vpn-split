@@ -2,13 +2,17 @@ diff --git a/app/adapters.py b/app/adapters.py
 index e60c9fe..32d300c 100644
 --- a/app/adapters.py
 +++ b/app/adapters.py
-@@ -60,6 +60,12 @@ def _build_hagb(ch, spec, vnc_pwd, vpn_net):
+@@ -60,6 +60,16 @@ def _build_hagb(ch, spec, vnc_pwd, vpn_net):
          "network": vpn_net,
          "restart_policy": {"Name": "unless-stopped"},
      }
 +    if ch["vpn_type"] in ("atrust", "atrust_chromium"):
 +        from pathlib import Path
-+        kw["command"] = ["bash", "-c", Path(__file__).with_name("atrust_start.sh").read_text()]
++        import auto_routes, limits
++        kw.update(limits.resources(auto_routes.OPTIONS))
++        base = Path(__file__).parent
++        script = (base / "egress.sh").read_text() + "\n" + (base / "atrust_start.sh").read_text()
++        kw["command"] = ["bash", "-c", script]
 +    if env.get("CHROMIUM"):
 +        kw["environment"]["LOGIN_URL"] = ch["server"]
 +        kw["extra_hosts"] = {"localhost.sangfor.com.cn": "127.0.0.1"}
@@ -333,14 +337,15 @@ index 6c4d4a8..a9adf05 100644
 +            *([{"name": "ch-univpn", "type": "socks5", "server": "univpn", "port": 1080}] if auto_routes.NESTED else []),
 +            {"name": "ch-domain-policy", "type": "http", "server": "app", "port": 8181},
 +        ])
-+        rules = rules + auto_routes.additions(auto_routes.current)
++        rules = auto_routes.merge_rules(rules, auto_routes.current, chs)
      base["proxy-groups"] = []
      # enabled 规则拆两桶:domain 桶按标签数降序、同级保持输入序(ORDER BY id),整体在前;ip 桶按 CIDR
      # 前缀长度全局降序、同长度稳定保序(sorted 稳定)。输出:domain 全部→ip 全部→MATCH 恒最后。
 @@ -371,9 +408,15 @@ def build_mihomo_config(base, chs, rules):
      domains = sorted(domains, key=lambda r: len(r["pattern"].split(".")), reverse=True)
      ips = sorted(ips, key=lambda r: _cidr_prefix_len(r["pattern"]), reverse=True)
-     out = [f"DOMAIN-SUFFIX,{r['pattern']},ch-{r['channel_id']}" for r in domains]
+-    out = [f"DOMAIN-SUFFIX,{r['pattern']},ch-{r['channel_id']}" for r in domains]
++    out = [f"DOMAIN-SUFFIX,{r['pattern']}," + ("ch-" + r["channel_id"] if r["channel_id"] else "REJECT") for r in domains]
 -    out += [f"IP-CIDR,{r['pattern']},ch-{r['channel_id']},no-resolve" for r in ips]
 +    seen = set()
 +    for r in ips:

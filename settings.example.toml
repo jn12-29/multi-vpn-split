@@ -31,6 +31,17 @@ check_interval = 20
 retry_intervals = [5, 15, 30, 60, 120]
 login_timeout = 90
 
+# Per VPN container. Growth counts new Dante processes per sample.
+[protection]
+pids_limit = 1024
+memory_mb = 3072
+cpus = 2
+dante_max = 160
+dante_growth = 60
+sample_seconds = 5
+cooldown_seconds = 60
+resume_gap_seconds = 15
+
 # Optional. Supply a locally built compatible Linux GUI image.
 # [nested]
 # parent = "Campus"

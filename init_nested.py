@@ -7,9 +7,22 @@ import os
 from pathlib import Path
 import pwd
 import ssl
+import subprocess
 
 HOME = Path("/home/vpnuser/UniVPN")
 APP = Path("/usr/local/UniVPN")
+
+# UniVPN reaches its gateway only through the parent's on-link HTTP proxy.
+# Suppress default routes while retaining connected Docker and tunnel routes.
+NETWORK_POLICY = """
+set -eu
+ip -4 rule show pref 90 | grep -q 'prohibit' || ip -4 rule add pref 90 to "$1" prohibit
+ip -4 rule show pref 100 | grep -q 'suppress_prefixlength 0' ||
+    ip -4 rule add pref 100 lookup main suppress_prefixlength 0
+for family in -4 -6; do
+    ip "$family" rule show pref 101 | grep -q 'prohibit' || ip "$family" rule add pref 101 prohibit
+done
+"""
 
 
 def verify_gateway(parent, settings):
@@ -69,6 +82,7 @@ def configure(home, template, parent, settings):
 
 if __name__ == "__main__":
     cfg = json.loads(Path("/local/settings.json").read_text())
+    subprocess.run(["sh", "-c", NETWORK_POLICY, "policy", cfg["nested"]["gateway"]], check=True)
     os.umask(0o077)
     configure(HOME, APP / "sysconfig.ini", os.environ["PARENT_HOST"], cfg["nested"])
     account = pwd.getpwnam("vpnuser")

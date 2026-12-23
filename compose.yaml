@@ -38,6 +38,11 @@ services:
     restart: unless-stopped
   univpn:
     profiles: [nested]
+    pids_limit: ${PIDS_LIMIT:-1024}
+    mem_limit: ${MEM_LIMIT:-3221225472}
+    memswap_limit: ${MEMSWAP_LIMIT:-6442450944}
+    cpu_period: ${CPU_PERIOD:-100000}
+    cpu_quota: ${CPU_QUOTA:-200000}
     image: ${INNER_IMAGE:-local/univpn:disabled}
     command: ["python3", "/opt/init_nested.py"]
     restart: "no"

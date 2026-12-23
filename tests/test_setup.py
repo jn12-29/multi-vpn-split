@@ -31,6 +31,7 @@ class ProvisionTests(unittest.TestCase):
         cfg["local"]["clash_port"] = 7890
         cfg["local"]["exclude"] = ["192.168.8.0/24"]
         cfg["recovery"]["enabled"] = False
+        cfg["protection"]["memory_mb"] = 2048
         edited = setup.serialize(original, cfg)
         self.assertTrue(edited.startswith("# User note"))
         self.assertEqual(tomllib.loads(edited), cfg)
@@ -122,6 +123,15 @@ class ShellTests(unittest.TestCase):
             row.update(online=True, phase="online")
             panel.render(data)
             self.assertIn("Clash 已验证", panel.rows["PrivateSite"][0]["text"])
+            panel.power.subscription.Callback(None, 0x12, None)
+            panel.dispatch()
+            self.assertFalse(panel.verified)
+            worker.assert_called_with(panel.update_network)
+            with patch("subprocess.run") as network:
+                panel.update_network()
+                self.assertEqual(network.call_args.args[0][-1], "network")
+                panel.dispatch()
+                worker.assert_called_with(panel.read_status, True)
             panel.progress("internal.example\npassword=secret")
             for line in panel.log.get("1.0", "end-1c").splitlines():
                 self.assertRegex(line, r"^\d\d:\d\d:\d\d  ")

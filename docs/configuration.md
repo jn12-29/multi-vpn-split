@@ -48,6 +48,7 @@ probe = "ssh://jump.research.example:22"
 | `verify` | 可选。Clash 分流测试使用的备用 TLS 或 SSH 地址，默认使用 `probe` |
 | `local.clash_port` | Clash Verge 的实际混合端口。接入并验证后再保存 |
 | `recovery` | 在「端口与恢复策略」中设置等待时间和重试间隔，详见[自动恢复](recovery.md) |
+| `protection` | 可选。在 TOML 中设置每个 VPN 容器的资源上限、Dante 熔断和唤醒检查，向导保留这些设置 |
 
 ## 端口与探测
 

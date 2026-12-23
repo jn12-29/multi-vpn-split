@@ -43,6 +43,74 @@ def test_nested_and_peer_conflict(monkeypatch):
     ]
 
 
+def test_offline_overrides_stored_ip_and_domain(monkeypatch):
+    import manager
+    channels = [dict(name="Campus", id="a")]
+    fixed = [dict(kind=kind, pattern=value, enabled=True, channel_id="a") for kind, value in
+             [("ip", "192.0.2.15/32"), ("ip", "192.0.2.18/32"), ("domain", "internal.campus.example")]]
+    state = dict(a=dict(name="Campus", online=False, networks=["192.0.2.15/32"]))
+    monkeypatch.setattr(ar, "current", state)
+    monkeypatch.setattr(ar, "ENABLED", True)
+    rules = manager.build_mihomo_config({}, channels, fixed)["rules"]
+    assert rules.count("IP-CIDR,192.0.2.15/32,REJECT,no-resolve") == 1
+    assert "IP-CIDR,192.0.2.18/32,REJECT,no-resolve" in rules
+    assert "DOMAIN-SUFFIX,internal.campus.example,REJECT" in rules
+    assert not any(",ch-a" in r for r in rules)
+    state["a"]["online"] = True
+    rules = manager.build_mihomo_config({}, channels, fixed)["rules"]
+    assert "IP-CIDR,192.0.2.15/32,ch-a,no-resolve" in rules
+    assert "DOMAIN-SUFFIX,internal.campus.example,ch-a" in rules
+
+
+def test_dante_growth_cooldown_and_parent_gate(monkeypatch):
+    import protection
+    clock = Mock(return_value=10)
+    monkeypatch.setattr(protection, "time", Mock(monotonic=clock))
+    monkeypatch.setattr(protection, "apply_limits", Mock())
+    run = Mock()
+    monkeypatch.setattr(protection, "run", run)
+    dc = Mock()
+    client = dc.containers.get.return_value
+    client.attrs = {"State": {"Running": True, "StartedAt": "first"}}
+    client.top.return_value = {"Processes": [["1", "danted"]] * 22}
+    monitor = protection.Monitor(ar.OPTIONS, {"parent": "Campus"})
+    assert monitor.inspect(client, "a", True, False)
+    assert run.call_args.args[-2:] == ("8888", "closed")
+    monitor.parent_status(dc, "a", True)
+    assert run.call_args.args[-2:] == ("8888", "open")
+    clock.return_value += 5
+    client.top.return_value = {"Processes": [["1", "danted"]] * 90}
+    assert monitor.inspect(client, "a", True, False)
+    assert not monitor.available("a")
+    assert not monitor.samples["a"].parent_open
+    client.restart.assert_not_called()
+    assert not monitor.inspect(client, "a", True, False)
+    clock.return_value += 60
+    assert monitor.inspect(client, "a", True, False)
+    assert monitor.available("a")
+    assert run.call_args.args[-2:] == ("1080", "open")
+    assert not monitor.samples["a"].parent_open
+    assert protection.Sample(("a", 0)).excessive(160, 1, ar.OPTIONS)
+
+
+def test_nested_startup_owns_policy_until_supervisor(monkeypatch):
+    import protection
+    run = Mock()
+    monkeypatch.setattr(protection, "apply_limits", Mock())
+    monkeypatch.setattr(protection, "run", run)
+    monitor = protection.Monitor(ar.OPTIONS, {"gateway": "192.0.2.15"})
+    client = Mock()
+    client.attrs = {"State": {"StartedAt": "boot"}}
+    client.top.return_value = {"Processes": [["1", "python3"]]}
+    assert not monitor.inspect(client, ar.INNER, False, True)
+    assert not monitor.available(ar.INNER)
+    run.assert_not_called()
+    client.top.return_value = {"Processes": [["1", "supervisord"]]}
+    assert monitor.inspect(client, ar.INNER, False, False)
+    assert monitor.available(ar.INNER)
+    run.assert_called_once_with(client, "sh", "-c", protection.NETWORK_POLICY, "policy", "192.0.2.15")
+
+
 def test_tunnel_dns_does_not_confuse_two_fake_ip_pools():
     assert domain_policy.destination("h.research.example", "198.18.0.55", "tunnelFakeRc|fakeIP", "b") == (
         "vpn-b", 1080, "198.18.0.55")
@@ -82,6 +150,7 @@ def test_login_to_route_confirmation(monkeypatch, tmp_path):
 
     ar.sync()
     assert row()["phase"] == "waiting_login"
+    sample.assert_not_called()
     assert ar.fast_until > ar.time.monotonic()
     routes.return_value = ["192.0.2.0/24"]
     ar.sync()

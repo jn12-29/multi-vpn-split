@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, Request, build_opener
 
 import sources
-from overlay import recovery
+from overlay import limits, recovery
 
 ROOT = sources.ROOT
 CONFIG = Path.home() / ".config/multi-vpn-split/settings.toml"
@@ -72,7 +72,8 @@ def validate_local(local):
 
 
 def validate(cfg, live=False):
-    fields(cfg, ("local", "channels"), ("nested", "recovery"))
+    fields(cfg, ("local", "channels"), ("nested", "recovery", "protection"))
+    limits.options(cfg.get("protection", {}))
     validate_recovery(cfg.get("recovery", {}))
     validate_local(cfg["local"])
     names, suffixes = set(), set()
@@ -167,6 +168,8 @@ def prepare(cfg):
     else:
         env = dict(CONTROLLER_SECRET=secrets.token_hex(24), VNC_PASSWORD=secrets.token_hex(4))
     env.update({key.upper(): cfg["local"][key] for key in PORTS})
+    caps = limits.resources(limits.options(cfg.get("protection", {})))
+    env.update({key.upper(): value for key, value in caps.items()})
     if "nested" in cfg:
         env.update(INNER_IMAGE=cfg["nested"]["image"], INNER_INTERFACE=cfg["nested"]["interface"])
     env_file.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
@@ -178,10 +181,14 @@ def prepare(cfg):
     changed = settings.exists() and json.loads(settings.read_text()) != cfg
     if changed or not settings.exists():
         settings.write_text(json.dumps(cfg))
-    addresses = local / "connected.new"
+    update_network(local)
+    return changed
+
+
+def update_network(local):
+    addresses = local / f"connected-{os.getpid()}.new"
     addresses.write_bytes(subprocess.check_output(["ip", "-j", "-4", "addr", "show", "up"]))
     addresses.replace(local / "connected.json")
-    return changed
 
 
 def compose(*args, parent="", **kwargs):
@@ -321,6 +328,10 @@ class Gateway:
                     compose(*action, "--pull", "never", "univpn",
                             parent="vpn-" + ids[inner["parent"]], check=True)
                     nested_start = time.monotonic()
+                    # Compose can replace a previously online desktop after settings change.
+                    if status.get("UniVPN", {}).get("online"):
+                        snapshot = self.api("auto-routes/refresh", {})
+                        continue
                 if status.get("UniVPN", {}).get("online"):
                     print("UniVPN online", flush=True)
                     inner = None
@@ -371,7 +382,7 @@ class Gateway:
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "panel", "clash", "verify", "stop"])
+    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "panel", "clash", "verify", "stop", "network"])
     parser.add_argument("--config", type=Path, default=CONFIG)
     parser.add_argument("--channel", action="append", help="Channel to start, stop or verify. Repeat as needed.")
     parser.add_argument("--resume", action="store_true", help="Leave explicitly stopped channels off at sign-in.")
@@ -394,6 +405,8 @@ def main():
     gateway = Gateway(cfg["local"]["ui_port"], open_browser=not args.no_browser)
     if args.action == "check":
         print(f"Valid configuration: {len(cfg['channels'])} aTrust, nested={'nested' in cfg}")
+    elif args.action == "network":
+        update_network(STATE / "local")
     elif args.action == "panel":
         print(json.dumps(panel_info(cfg)))
     elif args.action == "clash":
