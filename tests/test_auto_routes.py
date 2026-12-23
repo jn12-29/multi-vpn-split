@@ -214,11 +214,13 @@ def loop(monkeypatch, tmp_path):
     monkeypatch.setattr(init_nested, "verify_gateway", check)
     dc = Mock()
     container = dc.containers.get.return_value
-    container.attrs = {"State": {"Status": "exited", "ExitCode": 1},
+    container.attrs = {"State": {"Status": "exited", "ExitCode": 1, "StartedAt": "initial"},
                        "Config": {"Env": ["PARENT_HOST=vpn-a"]}}
+    container.exec_run.return_value = Mock(exit_code=0, output=b"established\n")
     snapshot = {"a": dict(name="Campus", online=True),
                 "univpn": dict(name="UniVPN", online=False, tunnel=False)}
-    ctl = recovery.Recovery({"parent": "Campus"}, {"retry_intervals": [5, 15]}, tmp_path)
+    ctl = recovery.Recovery({"parent": "Campus", "gateway": "192.0.2.51", "port": 4443},
+                            {"retry_intervals": [5, 15]}, tmp_path)
 
     def step(seconds=0):
         clock.return_value += seconds
@@ -248,6 +250,7 @@ def test_wait_for_parent_and_gateway_with_backoff(loop):
     client.start.assert_called_once()
     assert step(1) == "starting"
     assert client.start.call_count == 2
+    client.attrs["State"]["Status"] = "running"
     snapshot["univpn"].update(online=True, tunnel=True)
     assert step() == "online"
     assert ctl.attempts == 0
@@ -263,8 +266,77 @@ def test_do_not_disrupt_authentication_or_service_outage(loop):
     assert step() == "online"
     snapshot["univpn"]["online"] = False
     assert step(500) == "probe_failed"
+    assert step(500) == "probe_failed"
+    client.exec_run.assert_called_with(["ss", "-Htn", "state", "established", "dst", "192.0.2.51:4443"])
     client.restart.assert_not_called()
     check.assert_not_called()
+
+
+def stale_session(loop):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    snapshot["univpn"].update(online=True, tunnel=True)
+    assert step() == "online"
+    snapshot["univpn"]["online"] = False
+    client.exec_run.return_value = Mock(exit_code=0, output=b"")
+    return loop
+
+
+def test_stale_tunnel_after_resume_restarts_once(loop):
+    ctl, step, snapshot, client, check = stale_session(loop)
+    assert step(1800) == "stale_tunnel"
+    assert ctl.status["retry_at"] == 1990
+    assert step(89) == "stale_tunnel"
+    check.assert_not_called()
+    assert step(1) == "starting"
+    check.assert_called_once_with("vpn-a", ctl.nested)
+    assert step(120) == "probe_failed"
+    assert step(300) == "probe_failed"
+    client.restart.assert_called_once_with(timeout=10)
+    snapshot["univpn"]["online"] = True
+    assert step() == "online"
+
+
+@pytest.mark.parametrize("event", ["socket", "error", "exception", "parent", "replaced", "probe"])
+def test_stale_tunnel_requires_continuous_evidence(loop, event):
+    ctl, step, snapshot, client, check = stale_session(loop)
+    assert step() == "stale_tunnel"
+    if event == "socket":
+        client.exec_run.return_value.output = b"established"
+    elif event == "error":
+        client.exec_run.return_value.exit_code = 1
+    elif event == "exception":
+        client.exec_run.side_effect = TimeoutError()
+    elif event == "parent":
+        snapshot["a"]["online"] = False
+    elif event == "replaced":
+        client.attrs["State"]["StartedAt"] = "replacement"
+    else:
+        snapshot["univpn"]["online"] = True
+    assert step(80) in ("probe_failed", "waiting_parent", "online")
+    assert ctl.stale_since is None
+    client.exec_run.side_effect = None
+    client.exec_run.return_value = Mock(exit_code=0, output=b"")
+    snapshot["univpn"]["online"] = False
+    snapshot["a"]["online"] = True
+    assert step(20) == ("probe_failed" if event == "replaced" else "stale_tunnel")
+    client.restart.assert_not_called()
+    check.assert_not_called()
+
+
+def test_stale_tunnel_timeout_and_pin(loop):
+    ctl, step, snapshot, client, check = stale_session(loop)
+    ctl.options["stale_tunnel_timeout"] = 0
+    assert step(300) == "probe_failed"
+    client.exec_run.assert_not_called()
+    ctl.options["stale_tunnel_timeout"] = 30
+    assert step() == "stale_tunnel"
+    check.side_effect = [TimeoutError(), False]
+    assert step(30) == "gateway_unreachable"
+    assert step(4) == "gateway_unreachable"
+    assert step(1) == "certificate_changed"
+    assert step(300) == "certificate_changed"
+    client.restart.assert_not_called()
 
 
 def test_parent_loss_then_one_reconnect_and_pause_for_login(loop):

@@ -30,6 +30,8 @@ enabled = true
 check_interval = 20
 retry_intervals = [5, 15, 30, 60, 120]
 login_timeout = 90
+# Failed service probe plus no parent-to-gateway TCP connection. Zero disables this check.
+stale_tunnel_timeout = 90
 
 # Per VPN container. Growth counts new Dante processes per sample.
 [protection]

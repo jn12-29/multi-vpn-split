@@ -52,6 +52,9 @@ def validate_recovery(options):
     options = recovery.DEFAULTS | options
     if type(options["enabled"]) is not bool:
         raise ValueError("recovery.enabled must be a boolean")
+    stale = options["stale_tunnel_timeout"]
+    if type(stale) is not int or stale < 0:
+        raise ValueError("recovery.stale_tunnel_timeout must be a non-negative integer")
     delays = options["retry_intervals"]
     if not isinstance(delays, list) or not delays or any(
             type(n) is not int or n < 1 for n in [options["check_interval"], options["login_timeout"], *delays]):
@@ -350,7 +353,7 @@ class Gateway:
                         raise RuntimeError("UniVPN startup failed. Check the parent and container logs.")
                     if (state.startswith("running") and status.get("UniVPN", {}).get("desktop")
                             and "UniVPN" not in opened
-                            and phase not in ("probe_failed", "gateway_unreachable", "reconnecting")
+                            and phase not in ("probe_failed", "stale_tunnel", "gateway_unreachable", "reconnecting")
                             and time.monotonic() - nested_start > 35):
                         self.login("/local/univpn")
                         opened.add("UniVPN")

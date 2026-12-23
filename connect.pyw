@@ -38,6 +38,7 @@ MESSAGES = {
 RECOVERY = {
     "waiting_parent": "等待上级通道", "stopped": "已主动停止", "starting": "等待连接",
     "reconnecting": "等待隧道恢复", "login_required": "请检查登录",
+    "stale_tunnel": "隧道路由仍在，网关已断开",
     "certificate_changed": "证书变化，已阻止", "profile_changed": "请核对保存的账号",
     "parent_changed": "请重新启动通道", "probe_failed": "内网服务探测失败",
     "gateway_unreachable": "网关不可达", "start_failed": "容器启动失败",
@@ -322,6 +323,9 @@ class Panel:
                 if phase in ("gateway_unreachable", "start_failed"):
                     due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
                     routes.config(text=due + " 重试")
+                if phase == "stale_tunnel":
+                    due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
+                    routes.config(text=due + " 起可自动重连")
                 if phase == "cooldown":
                     routes.config(text=f"{item.get('retry_in', 0)} 秒后重新探测")
             if self.phases.get(name) != phase:

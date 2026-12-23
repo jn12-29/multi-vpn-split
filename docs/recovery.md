@@ -35,9 +35,16 @@ enabled = true
 check_interval = 20
 retry_intervals = [5, 15, 30, 60, 120]
 login_timeout = 90
+stale_tunnel_timeout = 90
 ```
 
-所有时间均为正整数秒。`check_interval` 控制恢复检查间隔。重试延迟按列表递增，耗尽后沿用末项，连接成功后重置。检查和探测本身也需要时间。`enabled = false` 关闭网关自动恢复，保留手动启动、Windows 登录启动以及路由探测。aTrust 仍由 Docker 和厂商客户端管理。
+时间以整数秒计。`check_interval` 控制恢复检查间隔。重试延迟按列表递增，耗尽后沿用末项，连接成功后重置。检查和探测本身也需要时间。`enabled = false` 关闭网关自动恢复，保留手动启动、Windows 登录启动以及路由探测。aTrust 仍由 Docker 和厂商客户端管理。
+
+### 唤醒后仍有路由但连不上
+
+当本次运行的 UniVPN 曾通过业务探测，随后探测失败但虚拟网卡仍有路由时，网关会在父容器内用 `ss` 检查到 `nested.gateway:nested.port` 的已建立 TCP 连接。只有查询成功且连接数为零，才开始计时。在「本机端口和恢复策略」中可修改「网关断连等待」或直接设置 `stale_tunnel_timeout`。默认 90 秒，设为 0 仅关闭这项判断。
+
+倒计时从首次确认断链开始。父通道离线、连接重现、查询失败或业务恢复都会取消本次计时。到期后，下一轮检查再次确认断链，再通过父代理进行网关和证书预检。预检通过才重启 UniVPN 一次。此后须重新通过业务探测才能再次触发，避免打断登录。仅有业务服务故障，或 TCP 尚显示已建立但不再传输数据时，网关会保留客户端，继续探测。
 
 | 状态 | 行为 |
 |---|---|
@@ -45,7 +52,8 @@ login_timeout = 90
 | `gateway_unreachable` / `start_failed` | 无法经父代理连到网关或容器启动失败，按退避计划重试。`retry_at` 是下一次尝试的 Unix 时间 |
 | `reconnecting` | 曾经在线的客户端丢失隧道路由后，先留出 `login_timeout` 让客户端自行恢复。仍未恢复时，经父代理预检成功后重启一次 |
 | `starting` / `login_required` | 新启动的客户端在等待期内没有建立隧道，保留登录窗口并提示人工检查。此状态由超时推断，无法直接识别厂商的 MFA 窗口 |
-| `probe_failed` | 有隧道路由但业务探测失败，保留会话，继续探测 |
+| `stale_tunnel` | 隧道路由仍在，业务探测失败且父代理到网关的 TCP 连接已断开。`retry_at` 是最早可重连的 Unix 时间 |
+| `probe_failed` | 有隧道路由但业务探测失败，暂未满足自动重连条件，保留会话并继续探测 |
 | `certificate_changed` / `profile_changed` | 证书指纹不符或已保存账号属于另一网关，停止启动。先核实变更，避免自动使用错误的账号 |
 | `stopped` | 已主动停用，监测程序不再启动该通道 |
 

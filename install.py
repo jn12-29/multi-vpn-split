@@ -281,7 +281,8 @@ class Wizard:
         ttk.Checkbutton(win, text="启用 UniVPN 自动恢复", variable=enabled).pack(anchor="w", pady=(12, 4))
         timing = fields(win, [("check_interval", "检查间隔", "秒"),
                               ("retry_intervals", "退避间隔", "逗号分隔，单位秒"),
-                              ("login_timeout", "等待登录", "秒")],
+                              ("login_timeout", "等待登录", "秒"),
+                              ("stale_tunnel_timeout", "网关断连等待", "保留路由时等待的秒数，0 关闭")],
                         dict(recovery, retry_intervals=", ".join(map(str, recovery["retry_intervals"]))))
 
         def save():
@@ -295,6 +296,7 @@ class Wizard:
                 times = values(timing)
                 options = dict(enabled=enabled.get(), check_interval=number(times["check_interval"], "检查间隔"),
                                login_timeout=number(times["login_timeout"], "等待登录"),
+                               stale_tunnel_timeout=number(times["stale_tunnel_timeout"], "网关断连等待"),
                                retry_intervals=[number(n, "退避间隔") for n in times["retry_intervals"].split(",")])
                 split.validate_recovery(options)
             except ValueError as exc:

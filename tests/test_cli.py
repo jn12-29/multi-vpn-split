@@ -147,6 +147,10 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(caps["mem_limit"], 1024**3)
 
     def test_recovery_options(self):
+        split.validate_recovery({"stale_tunnel_timeout": 0})
+        for value in (-1, False, 2.5, "90"):
+            with self.assertRaises(ValueError):
+                split.validate_recovery({"stale_tunnel_timeout": value})
         for key, value in [("enabled", 1), ("retry_intervals", []), ("retry_intervals", [30, 5]),
                            ("check_interval", 0), ("login_timeout", False), ("unknown", True)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):

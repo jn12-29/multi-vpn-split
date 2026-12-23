@@ -31,6 +31,7 @@ class ProvisionTests(unittest.TestCase):
         cfg["local"]["clash_port"] = 7890
         cfg["local"]["exclude"] = ["192.168.8.0/24"]
         cfg["recovery"]["enabled"] = False
+        cfg["recovery"]["stale_tunnel_timeout"] = 0
         cfg["protection"]["memory_mb"] = 2048
         edited = setup.serialize(original, cfg)
         self.assertTrue(edited.startswith("# User note"))
