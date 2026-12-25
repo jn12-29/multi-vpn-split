@@ -13,6 +13,7 @@ import yaml
 
 import store
 import limits
+from nested_health import Health
 from protection import Monitor
 from recovery import Recovery
 from ruleutil import normalize_stored_rule
@@ -25,6 +26,7 @@ OPTIONS = limits.options(SETTINGS.get("protection", {}))
 monitor = Monitor(OPTIONS, NESTED) if ENABLED else None
 recovery = Recovery(NESTED, SETTINGS.get("recovery", {})) if NESTED else None
 INNER = "univpn"
+health = Health()
 CLASSIFIER = "domain-policy"
 RESERVED = tuple(map(ip.ip_network, [
     "0.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
@@ -135,21 +137,34 @@ def discover(dc, channels, previous, *, force=False):
         snapshot[cid] = dict(name=ch["name"], online=live,
                              routes=routes if live else old.get("routes", []))
     if NESTED:
-        import manager
         parent = any(c["name"] == NESTED["parent"] and c["online"] for c in snapshot.values())
+        client = None
         try:
-            desktop_ready = parent and bool(dc.containers.get("mvsplit-univpn-1").ports.get("6901/tcp"))
+            if parent:
+                client = dc.containers.get("mvsplit-univpn-1")
         except docker.errors.NotFound:
-            desktop_ready = False
-        routes = read_routes(dc, "mvsplit-univpn-1", NESTED["interface"]) if parent else []
-        online = bool(routes) and (not monitor or monitor.available(INNER)) and manager._probe_once(
-            dict(id=INNER, probe_url=NESTED["probe"]))[0]
-        snapshot[INNER] = dict(name="UniVPN", online=online, tunnel=bool(routes),
+            pass
+        desktop_ready = bool(client and client.ports.get("6901/tcp"))
+        guarded = client and client.attrs["State"]["Running"] and (not monitor or monitor.available(INNER))
+        routes = read_routes(dc, "mvsplit-univpn-1", NESTED["interface"]) if guarded else []
+        networks = filtered(routes, reserved)
+        if guarded:
+            details = health.sample(client, NESTED, networks)
+        else:
+            health.failed_since = None
+            details = {}
+        checks = details.get("checks", [])
+        snapshot[INNER] = dict(name="UniVPN", online=bool(checks and checks[0]["ok"]),
+                               tunnel=bool(routes), forwarding=bool(networks), **details,
                                routes=routes or previous.get(INNER, {}).get("routes", []))
     # Keep offline destinations on the original VPN, never on a public proxy.
     for info in snapshot.values():
         info["networks"] = list(map(str, filtered(info["routes"], reserved)))
     return snapshot
+
+
+def can_forward(info):
+    return info["forwarding"] if "forwarding" in info else info["online"]
 
 
 def additions(snapshot):
@@ -165,7 +180,7 @@ def additions(snapshot):
     for net, candidates in owners.items():
         # Explicit UniVPN policy wins a tie. Ambiguous peer routes stay blocked.
         target = INNER if INNER in candidates else candidates[0] if len(candidates) == 1 else None
-        if target and not snapshot[target]["online"]:
+        if target and not can_forward(snapshot[target]):
             target = None
         result.append(dict(kind="ip", pattern=net, channel_id=target, enabled=True))
     return result
@@ -177,7 +192,7 @@ def merge_rules(rules, snapshot, channels):
     blocked = [r for r in generated if r["channel_id"] is None]
     active = [r for r in generated if r["channel_id"] is not None]
     managed = {ch["id"] for ch in channels if ch.get("name") in SUFFIXES}
-    offline = {cid for cid in managed | snapshot.keys() if not snapshot.get(cid, {}).get("online")}
+    offline = {cid for cid in managed | snapshot.keys() if cid not in snapshot or not can_forward(snapshot[cid])}
     fixed = [dict(r, channel_id=None) if r["channel_id"] in offline else r for r in rules]
     return blocked + fixed + active
 
@@ -206,18 +221,22 @@ def _sync(force):
     if not previous and STATE.exists():
         previous = json.loads(STATE.read_text())
     state = discover(manager.dc, store.list_channels(), previous, force=force)
-    if state != current:
+    # Only a routing change should reload Mihomo or touch the persisted route table.
+    routing = state.copy()
+    if INNER in state:
+        routing[INNER] = {k: state[INNER][k] for k in ("name", "routes", "networks", "forwarding")}
+    if routing != current:
         import domain_policy
         domain_policy.resolve.cache_clear()
         old = current
-        current = state
+        current = routing
         try:
             if manager.rebuild() != 204:
                 raise RuntimeError("Mihomo did not confirm automatic routes")
         except Exception:
             current = old
             raise
-        STATE.write_text(json.dumps(state))
+        STATE.write_text(json.dumps(routing))
     if any(not item["online"] and published.get(cid, {}).get("online", True)
            for cid, item in state.items()):
         accelerate()
@@ -238,7 +257,11 @@ def status():
         if phase != "online":
             row["online"] = False
     if "UniVPN" in result["channels"]:
-        result["channels"]["UniVPN"]["desktop"] = desktop_ready
+        row = result["channels"]["UniVPN"]
+        row["desktop"] = desktop_ready
+        row.update({key: published[INNER][key] for key in (
+            "tunnel", "forwarding", "authenticated", "stages_s", "started_at", "checks")
+                    if key in published[INNER]})
     if monitor:
         for row in result["channels"].values():
             sample = monitor.samples.get(row["id"])

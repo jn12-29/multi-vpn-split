@@ -147,14 +147,25 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(caps["mem_limit"], 1024**3)
 
     def test_recovery_options(self):
+        split.validate_recovery({"unresponsive_timeout": 0})
         split.validate_recovery({"stale_tunnel_timeout": 0})
         for value in (-1, False, 2.5, "90"):
             with self.assertRaises(ValueError):
                 split.validate_recovery({"stale_tunnel_timeout": value})
         for key, value in [("enabled", 1), ("retry_intervals", []), ("retry_intervals", [30, 5]),
-                           ("check_interval", 0), ("login_timeout", False), ("unknown", True)]:
+                           ("check_interval", 0), ("login_timeout", False), ("unknown", True),
+                           ("restart_cooldown", 0), ("unresponsive_timeout", -1)]:
             with self.subTest(key=key, value=value), self.assertRaises(ValueError):
                 self.config["recovery"] = {key: value}
+                split.validate(self.config)
+
+    def test_health_probes(self):
+        self.config["nested"] = self.inner
+        split.validate(self.config)
+        for bad in ("tcp://192.0.2.49:80", ["icmp://192.0.2.49:123"], ["tcp://192.0.2.49"],
+                    ["icmp://host.example"], [self.inner["probe"]], [False], ["tcp://192.0.2.49:0"]):
+            self.inner["health_probes"] = bad
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
                 split.validate(self.config)
 
     def test_verify_nested_alone_and_reject_unknown_before_start(self):

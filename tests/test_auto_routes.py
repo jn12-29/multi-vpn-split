@@ -195,13 +195,74 @@ def test_nested_requires_parent_and_probe(monkeypatch):
     assert not ar.discover(None, [], {})[ar.INNER]["online"]
     monkeypatch.setattr(manager, "_probe_once", lambda ch: (False, None))
     dc = Mock()
+    monkeypatch.setattr(ar, "health", ar.Health())
+    dc.containers.get.return_value.attrs = {"State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"}}
     dc.containers.get.return_value.ports = {}
-    assert not ar.discover(dc, [campus], {})[ar.INNER]["online"]
+    state = ar.discover(dc, [campus], {})
+    assert not state[ar.INNER]["online"] and state[ar.INNER]["forwarding"]
+    assert ar.additions(state)[-1]["channel_id"] == ar.INNER
     assert not ar.desktop_ready
     monkeypatch.setattr(manager, "_probe_once", lambda ch: (ch["id"] == "univpn", 1))
     dc.containers.get.return_value.ports = {"6901/tcp": [{}]}
     assert ar.discover(dc, [campus], {})[ar.INNER]["online"]
     assert ar.desktop_ready
+
+
+def test_nested_routing_does_not_flap_with_health(monkeypatch, tmp_path):
+    import manager
+    monkeypatch.setattr(ar, "STATE", tmp_path / "routes.json")
+    monkeypatch.setattr(ar, "current", {})
+    inner = dict(name="UniVPN", routes=["192.0.2.0/24"], networks=["192.0.2.0/24"],
+                 forwarding=True, tunnel=True, online=False)
+    monkeypatch.setattr(ar, "discover", lambda *a, **kw: {ar.INNER: inner.copy()})
+    monkeypatch.setattr(ar.store, "list_channels", lambda: [])
+    rebuild = Mock(return_value=204)
+    monkeypatch.setattr(manager, "rebuild", rebuild)
+    fixed = [dict(kind="ip", pattern="192.0.2.48/32", channel_id=ar.INNER)]
+    for online in [False, True, False]:
+        inner.update(online=online, checks=[dict(ok=online, kind="ssh", ms=4)])
+        ar.sync()
+        assert ar.status()["channels"]["UniVPN"]["online"] is online
+        assert all(r["channel_id"] == ar.INNER for r in ar.merge_rules(fixed, ar.current, []))
+    assert rebuild.call_count == 1
+    inner.update(forwarding=False, tunnel=False)
+    ar.sync()
+    assert rebuild.call_count == 2
+    assert all(r["channel_id"] is None for r in ar.merge_rules(fixed, ar.current, []))
+
+
+def test_health_checks_and_stages(monkeypatch):
+    import manager
+    client = Mock()
+    client.attrs = {"State": {"StartedAt": "2026-01-01T00:00:00Z"}}
+    ping = Mock(exit_code=1)
+    client.exec_run.side_effect = lambda args: ping if args[0] == "ping" else Mock(
+        exit_code=0, output=b"1767225602.5")
+    nested = dict(interface="tun1", probe="ssh://192.0.2.48:22",
+                  health_probes=["icmp://192.0.2.48", "tcp://192.0.2.49:443"])
+    manager_probe = Mock(return_value=(False, None))
+    monkeypatch.setattr(manager, "_probe_once", manager_probe)
+    health = ar.Health()
+    def sample():
+        return health.sample(client, nested, [ip_network("192.0.2.0/24")])
+    first = sample()
+    assert first["authenticated"] and first["stages_s"]["auth"] == 2.5
+    assert [r["kind"] for r in first["checks"]] == ["ssh", "icmp", "tcp"]
+    assert first["failed_since"] is not None and first["failed_since"] == sample()["failed_since"]
+    ping.exit_code = 0
+    assert sample()["failed_since"] is None
+    ping.exit_code = 2
+    assert sample()["checks"][1]["ok"] is None
+    ping.exit_code = 1
+    nested["health_probes"][1] = "tcp://198.51.100.1:80"
+    assert sample()["failed_since"] is None
+    manager_probe.return_value = (True, 1)
+    healthy = sample()
+    assert len(healthy["checks"]) == 1 and "service_observed" in healthy["stages_s"]
+    client.attrs["State"]["StartedAt"] = "2026-01-01T00:01:00Z"
+    client.exec_run.side_effect = None
+    client.exec_run.return_value = Mock(exit_code=0, output=b"")
+    assert health.sample(client, nested, [])["stages_s"] == {}
 
 
 @pytest.fixture
@@ -282,6 +343,51 @@ def stale_session(loop):
     return loop
 
 
+def test_unresponsive_at_first_login_then_cooldown(loop):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    inner = snapshot["univpn"]
+    inner.update(tunnel=True, authenticated=True, failed_since=100)
+    assert step() == "unresponsive"
+    assert ctl.status["retry_at"] == 220
+    assert step(119) == "unresponsive"
+    assert step(1) == "starting"
+    client.restart.assert_called_once_with(timeout=10)
+    client.attrs["State"]["StartedAt"] = "second"
+    inner.update(failed_since=221)
+    assert step(150) == "probe_failed"
+    inner["online"] = True
+    assert step() == "online"
+    inner.update(online=False, failed_since=370)
+    assert step(120) == "restart_cooldown"
+    assert ctl.status["retry_at"] == 820
+    assert step(329) == "restart_cooldown"
+    assert step(1) == "starting"
+    assert client.restart.call_count == check.call_count == 2
+
+
+def test_unresponsive_preserves_login_and_requires_evidence(loop):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    inner = snapshot["univpn"]
+    inner.update(tunnel=True, failed_since=100)
+    assert step(500) == "probe_failed"
+    inner["authenticated"] = True
+    ctl.options["unresponsive_timeout"] = 0
+    assert step(500) == "probe_failed"
+    ctl.options["unresponsive_timeout"] = 60
+    client.exec_run.return_value.exit_code = 1
+    assert step() == "probe_failed"
+    client.exec_run.return_value.exit_code = 0
+    inner["failed_since"] = None
+    assert step(200) == "probe_failed"
+    inner["failed_since"] = 1300
+    assert step(59) == "unresponsive"
+    check.return_value = False
+    assert step(1) == "certificate_changed"
+    client.restart.assert_not_called()
+
+
 def test_stale_tunnel_after_resume_restarts_once(loop):
     ctl, step, snapshot, client, check = stale_session(loop)
     assert step(1800) == "stale_tunnel"
@@ -295,6 +401,15 @@ def test_stale_tunnel_after_resume_restarts_once(loop):
     client.restart.assert_called_once_with(timeout=10)
     snapshot["univpn"]["online"] = True
     assert step() == "online"
+
+
+def test_auxiliary_success_cancels_restart(loop):
+    ctl, step, snapshot, client, check = stale_session(loop)
+    assert step() == "stale_tunnel"
+    snapshot["univpn"]["checks"] = [dict(ok=False), dict(ok=True)]
+    assert step(100) == "probe_failed"
+    assert ctl.stale_since is None
+    client.restart.assert_not_called()
 
 
 @pytest.mark.parametrize("event", ["socket", "error", "exception", "parent", "replaced", "probe"])

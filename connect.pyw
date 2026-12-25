@@ -39,6 +39,9 @@ RECOVERY = {
     "waiting_parent": "等待上级通道", "stopped": "已主动停止", "starting": "等待连接",
     "reconnecting": "等待隧道恢复", "login_required": "请检查登录",
     "stale_tunnel": "隧道路由仍在，网关已断开",
+    "unresponsive": "隧道仍在，多项探测失败",
+    "restart_cooldown": "等待重启冷却结束",
+    "waiting_tunnel": "认证成功，等待隧道",
     "certificate_changed": "证书变化，已阻止", "profile_changed": "请核对保存的账号",
     "parent_changed": "请重新启动通道", "probe_failed": "内网服务探测失败",
     "gateway_unreachable": "网关不可达", "start_failed": "容器启动失败",
@@ -308,6 +311,8 @@ class Panel:
                 count += 1
                 state = "●  在线"
                 detail = f"{item['networks']} 条路由"
+                if item.get("checks"):
+                    detail += f" · {item['checks'][0]['ms']} ms"
                 if name in self.verified:
                     state += " · Clash 已验证"
                     detail += " · " + self.verified[name]
@@ -318,12 +323,18 @@ class Panel:
                 routes.config(text="")
                 if name == "UniVPN" and phase != "cooldown" and recovery.get("state") in RECOVERY:
                     phase = recovery["state"]
+                if item.get("tunnel") and phase in ("offline", "starting", "login_required", "disabled"):
+                    phase = "probe_failed"
+                elif item.get("authenticated") and not item.get("tunnel") and phase == "starting":
+                    phase = "waiting_tunnel"
                 warning = phase in ("certificate_changed", "profile_changed", "login_required", "cooldown")
                 status.config(text="●  " + self.phase_label(phase), fg=RED if warning else MUTED)
                 if phase in ("gateway_unreachable", "start_failed"):
                     due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
                     routes.config(text=due + " 重试")
-                if phase == "stale_tunnel":
+                if phase == "probe_failed" and item.get("forwarding"):
+                    routes.config(text="隧道已建立 · 保留专属分流")
+                if phase in ("stale_tunnel", "unresponsive", "restart_cooldown"):
                     due = time.strftime("%H:%M:%S", time.localtime(recovery["retry_at"]))
                     routes.config(text=due + " 起可自动重连")
                 if phase == "cooldown":
@@ -331,6 +342,14 @@ class Panel:
             if self.phases.get(name) != phase:
                 self.phases[name] = phase
                 self.record(self.phase_label(phase), name)
+            if fresh and name == "UniVPN" and item.get("stages_s"):
+                stages = item["stages_s"]
+                if getattr(self, "last_stages", None) != (item["started_at"], stages):
+                    self.last_stages = (item["started_at"], stages)
+                    self.record("启动后 " + " · ".join(
+                        f"{label} {stages[key]:g}s" for key, label in (
+                            ("auth", "认证成功"), ("tunnel_observed", "检测到隧道"),
+                            ("service_observed", "业务可用")) if key in stages), name)
             if item.get("id") and (name != "UniVPN" or item.get("desktop")):
                 path = "local/univpn" if name == "UniVPN" else f"channel.html?id={item['id']}#login"
                 login.config(state="normal", command=lambda p=path: self.open_login(self.url + p))

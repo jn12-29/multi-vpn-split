@@ -42,7 +42,8 @@ def endpoint(value, schemes):
     url = urlsplit(value)
     if (url.scheme not in schemes or not hostname(url.hostname or "") or url.username is not None
             or url.query or url.fragment or url.port == 0
-            or (url.scheme != "https" and (not url.port or url.path))):
+            or (url.scheme == "icmp" and url.netloc != url.hostname)
+            or (url.scheme != "https" and (url.path or (url.scheme != "icmp" and not url.port)))):
         raise ValueError(f"Expected a host with scheme {schemes}, no credentials or parameters")
     return url.hostname
 
@@ -52,12 +53,13 @@ def validate_recovery(options):
     options = recovery.DEFAULTS | options
     if type(options["enabled"]) is not bool:
         raise ValueError("recovery.enabled must be a boolean")
-    stale = options["stale_tunnel_timeout"]
-    if type(stale) is not int or stale < 0:
-        raise ValueError("recovery.stale_tunnel_timeout must be a non-negative integer")
+    for key in ("stale_tunnel_timeout", "unresponsive_timeout"):
+        if type(options[key]) is not int or options[key] < 0:
+            raise ValueError(f"recovery.{key} must be a non-negative integer")
     delays = options["retry_intervals"]
     if not isinstance(delays, list) or not delays or any(
-            type(n) is not int or n < 1 for n in [options["check_interval"], options["login_timeout"], *delays]):
+            type(n) is not int or n < 1 for n in [
+                options["check_interval"], options["login_timeout"], options["restart_cooldown"], *delays]):
         raise ValueError("Use positive integer seconds and at least one recovery retry interval")
     if delays != sorted(delays):
         raise ValueError("Use non-decreasing retry intervals")
@@ -103,7 +105,7 @@ def validate(cfg, live=False):
     if "nested" in cfg:
         inner = cfg["nested"]
         fields(inner, ("parent", "gateway", "port", "interface", "probe", "image"),
-               ("startup_pin_instead_of_client_check",))
+               ("startup_pin_instead_of_client_check", "health_probes"))
         if "startup_pin_instead_of_client_check" in inner and not re.fullmatch(
                 r"[0-9a-f]{64}", inner["startup_pin_instead_of_client_check"]):
             raise ValueError("Expected a lowercase SHA-256 certificate fingerprint")
@@ -116,6 +118,15 @@ def validate(cfg, live=False):
                 r"[a-z0-9./:@_-]+", inner["image"]):
             raise ValueError("Invalid nested interface or image")
         ipaddress.IPv4Address(endpoint(inner["probe"], ("ssh", "tls")))
+        extra = inner.get("health_probes", [])
+        if not isinstance(extra, list) or not all(isinstance(p, str) for p in extra):
+            raise ValueError("nested.health_probes must be a list of probe URLs")
+        seen = {inner["probe"]}
+        for probe in extra:
+            ipaddress.IPv4Address(endpoint(probe, ("icmp", "tcp", "ssh", "tls")))
+            if probe in seen:
+                raise ValueError("Use distinct UniVPN probes")
+            seen.add(probe)
         if live and inner["gateway"].startswith("192.0.2."):
             raise ValueError("Replace the example nested gateway")
 
@@ -353,7 +364,9 @@ class Gateway:
                         raise RuntimeError("UniVPN startup failed. Check the parent and container logs.")
                     if (state.startswith("running") and status.get("UniVPN", {}).get("desktop")
                             and "UniVPN" not in opened
-                            and phase not in ("probe_failed", "stale_tunnel", "gateway_unreachable", "reconnecting")
+                            and not status["UniVPN"].get("tunnel")
+                            and not status["UniVPN"].get("authenticated")
+                            and phase not in ("gateway_unreachable", "reconnecting")
                             and time.monotonic() - nested_start > 35):
                         self.login("/local/univpn")
                         opened.add("UniVPN")

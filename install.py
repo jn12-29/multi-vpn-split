@@ -31,6 +31,7 @@ INNER = [
     ("port", "网关端口", "9443"),
     ("interface", "隧道网卡", "cnem_vnic"),
     ("probe", "内网探测", "ssh://192.0.2.48:22"),
+    ("health_probes", "辅助探测（可选）", "icmp://192.0.2.48,tcp://192.0.2.49:443"),
 ]
 
 
@@ -282,7 +283,9 @@ class Wizard:
         timing = fields(win, [("check_interval", "检查间隔", "秒"),
                               ("retry_intervals", "退避间隔", "逗号分隔，单位秒"),
                               ("login_timeout", "等待登录", "秒"),
-                              ("stale_tunnel_timeout", "网关断连等待", "保留路由时等待的秒数，0 关闭")],
+                              ("stale_tunnel_timeout", "网关断连等待", "秒，0 关闭"),
+                              ("unresponsive_timeout", "多项探测失败等待", "秒，需配置辅助探测，0 关闭"),
+                              ("restart_cooldown", "重启冷却时间", "秒")],
                         dict(recovery, retry_intervals=", ".join(map(str, recovery["retry_intervals"]))))
 
         def save():
@@ -297,6 +300,8 @@ class Wizard:
                 options = dict(enabled=enabled.get(), check_interval=number(times["check_interval"], "检查间隔"),
                                login_timeout=number(times["login_timeout"], "等待登录"),
                                stale_tunnel_timeout=number(times["stale_tunnel_timeout"], "网关断连等待"),
+                               unresponsive_timeout=number(times["unresponsive_timeout"], "多项探测失败等待"),
+                               restart_cooldown=number(times["restart_cooldown"], "重启冷却时间"),
                                retry_intervals=[number(n, "退避间隔") for n in times["retry_intervals"].split(",")])
                 split.validate_recovery(options)
             except ValueError as exc:
@@ -324,7 +329,8 @@ class Wizard:
         parent = ttk.Combobox(row, values=names, state="readonly")
         parent.set(inner.get("parent", names[0]))
         parent.pack(side="left")
-        form = fields(holder, INNER, {"port": 9443, "interface": "cnem_vnic", **inner})
+        form = fields(holder, INNER, {"port": 9443, "interface": "cnem_vnic", **inner,
+                                      "health_probes": ", ".join(inner.get("health_probes", []))})
         source = tk.StringVar(value=self.image_source)
         folder = line(holder)
 
@@ -344,6 +350,7 @@ class Wizard:
                 if enabled.get():
                     data = dict(inner, **values(form), parent=parent.get())
                     data["port"] = number(data["port"], "UniVPN")
+                    data["health_probes"] = [p.strip() for p in data["health_probes"].split(",") if p.strip()]
                     if source.get() and not (Path(source.get()) / "Dockerfile").is_file():
                         raise ValueError("所选目录缺少 Dockerfile。")
                     if "startup_pin_instead_of_client_check" in inner and any(

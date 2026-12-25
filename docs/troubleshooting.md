@@ -14,7 +14,7 @@
 | 镜像构建失败 | 从日志首个失败步骤区分 Git、镜像仓库与安装包下载。先恢复访问，再重试。UniVPN 还要核对 GUI Dockerfile 和构建目录 |
 | 快捷方式失效 | 把仓库放在固定目录，然后从该目录运行 `.\install.cmd --shortcuts`。如有同名的其他程序快捷方式，请先自行改名 |
 | UniVPN 在等待 | 按 [状态表](recovery.md) 区分父通道离线、内层网关不可达、等待认证和业务探测失败 |
-| 唤醒后 UniVPN 仍有路由但不可用 | 运行 `python3 split.py status`。`stale_tunnel` 表示网关已确认上游断链，等待自动重连。`probe_failed` 表示需继续核对探测服务和父代理到网关的连接，见[唤醒后仍有路由但连不上](recovery.md#唤醒后仍有路由但连不上) |
+| 唤醒后 UniVPN 仍有路由但不可用 | 运行 `python3 split.py status`。`stale_tunnel` 表示已确认上游断链。`unresponsive` 表示上游连接仍在但多项探测全部失败。核对 `checks` 和 `forwarding`，见[唤醒后仍有路由但连不上](recovery.md#唤醒后仍有路由但连不上) |
 | 验证分流失败 | 核对 Windows 混合端口及 WSL 回环可达性。TLS 目标应使用证书对应的域名。排查时先用容器 SOCKS 做对照，见 [Clash 接入](clash-verge.md) |
 
 ## 定位问题

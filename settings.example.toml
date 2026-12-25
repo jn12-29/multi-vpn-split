@@ -32,6 +32,10 @@ retry_intervals = [5, 15, 30, 60, 120]
 login_timeout = 90
 # Failed service probe plus no parent-to-gateway TCP connection. Zero disables this check.
 stale_tunnel_timeout = 90
+# All configured checks fail with an established gateway connection. Zero disables.
+unresponsive_timeout = 120
+# Minimum seconds between automatic restarts of a running client.
+restart_cooldown = 600
 
 # Per VPN container. Growth counts new Dante processes per sample.
 [protection]
@@ -52,3 +56,4 @@ resume_gap_seconds = 15
 # port = 9443
 # interface = "cnem_vnic"
 # probe = "ssh://192.0.2.48:22"
+# health_probes = ["icmp://192.0.2.48", "tcp://192.0.2.49:443"]

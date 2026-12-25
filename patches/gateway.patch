@@ -309,7 +309,7 @@ index 6c4d4a8..a9adf05 100644
          t0 = time.monotonic()
          # verify=False:连通性探活,内网目标多为自签证书,不应因证书校验失败误判为不通。
 +        target = urlsplit(ch["probe_url"])
-+        if target.scheme in ("ssh", "tls"):
++        if target.scheme in ("ssh", "tls", "tcp"):
 +            with socks.create_connection(
 +                (target.hostname, target.port), timeout=6, proxy_type=socks.SOCKS5,
 +                proxy_addr=f"vpn-{ch['id']}", proxy_port=1080, proxy_rdns=True
@@ -317,7 +317,7 @@ index 6c4d4a8..a9adf05 100644
 +                if target.scheme == "ssh":
 +                    if conn.makefile("rb").read(4) != b"SSH-":
 +                        return False, None
-+                else:
++                elif target.scheme == "tls":
 +                    # Reachability only, no credentials or application data.
 +                    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
 +                    ctx.check_hostname = False

@@ -32,6 +32,9 @@ class ProvisionTests(unittest.TestCase):
         cfg["local"]["exclude"] = ["192.168.8.0/24"]
         cfg["recovery"]["enabled"] = False
         cfg["recovery"]["stale_tunnel_timeout"] = 0
+        cfg["recovery"]["unresponsive_timeout"] = 75
+        cfg["recovery"]["restart_cooldown"] = 360
+        cfg["nested"]["health_probes"] = ["icmp://198.51.100.9", "tcp://198.51.100.10:443"]
         cfg["protection"]["memory_mb"] = 2048
         edited = setup.serialize(original, cfg)
         self.assertTrue(edited.startswith("# User note"))
@@ -115,6 +118,13 @@ class ShellTests(unittest.TestCase):
             self.assertEqual(panel.refresh["state"], "normal")
             self.assertIn("检查代理", panel.rows["PrivateSite"][0]["text"])
             self.assertEqual(panel.rows["UniVPN"][2]["state"], "disabled")
+            data["channels"]["UniVPN"].update(tunnel=True, forwarding=True, authenticated=True,
+                started_at=1, stages_s=dict(auth=2, tunnel_observed=4))
+            data["recovery"] = dict(state="unresponsive", retry_at=time.time() + 120)
+            panel.render(data)
+            self.assertIn("多项探测失败", panel.rows["UniVPN"][0]["text"])
+            self.assertIn("自动重连", panel.rows["UniVPN"][1]["text"])
+            self.assertIn("认证成功", panel.log.get("1.0", "end-1c"))
             url = panel.url + "channel.html?id=private-id#login"
             panel.progress("Sign in: " + url)
             panel.progress("Sign in: " + url)
