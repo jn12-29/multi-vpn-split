@@ -15,7 +15,7 @@ import store
 import limits
 from nested_health import Health
 from protection import Monitor
-from recovery import Recovery
+from recovery import Recovery, stopped
 from ruleutil import normalize_stored_rule
 
 ENABLED = os.getenv("AUTO_ROUTES") == "1"
@@ -123,7 +123,9 @@ def discover(dc, channels, previous, *, force=False):
         live = bool(status and status["connected"] and (not monitor or monitor.available(cid)))
         if NESTED and ch["name"] == NESTED["parent"] and monitor:
             monitor.parent_status(dc, cid, live)
-        if (status or ch).get("status") in ("stopped", "down", "error"):
+        if ch.get("status") == "stopped":
+            phase = "stopped"
+        elif (status or ch).get("status") in ("stopped", "down", "error"):
             phase = "unavailable"
         elif not guarded:
             phase = "cooldown" if cid in monitor.samples else "guard_pending"
@@ -134,18 +136,19 @@ def discover(dc, channels, previous, *, force=False):
         else:
             phase = "waiting_login"
         progress[cid] = (ch["name"], phase)
-        snapshot[cid] = dict(name=ch["name"], online=live,
+        running = phase != "stopped" and bool(live or (monitor and cid in monitor.samples))
+        snapshot[cid] = dict(name=ch["name"], online=live, running=running,
                              routes=routes if live else old.get("routes", []))
     if NESTED:
         parent = any(c["name"] == NESTED["parent"] and c["online"] for c in snapshot.values())
         client = None
         try:
-            if parent:
-                client = dc.containers.get("mvsplit-univpn-1")
+            client = dc.containers.get("mvsplit-univpn-1")
         except docker.errors.NotFound:
             pass
-        desktop_ready = bool(client and client.ports.get("6901/tcp"))
-        guarded = client and client.attrs["State"]["Running"] and (not monitor or monitor.available(INNER))
+        running = bool(client and client.attrs["State"]["Running"])
+        desktop_ready = bool(parent and running and client.ports.get("6901/tcp"))
+        guarded = parent and running and (not monitor or monitor.available(INNER))
         routes = read_routes(dc, "mvsplit-univpn-1", NESTED["interface"]) if guarded else []
         networks = filtered(routes, reserved)
         if guarded:
@@ -154,7 +157,7 @@ def discover(dc, channels, previous, *, force=False):
             health.failed_since = None
             details = {}
         checks = details.get("checks", [])
-        snapshot[INNER] = dict(name="UniVPN", online=bool(checks and checks[0]["ok"]),
+        snapshot[INNER] = dict(name="UniVPN", running=running, online=bool(checks and checks[0]["ok"]),
                                tunnel=bool(routes), forwarding=bool(networks), **details,
                                routes=routes or previous.get(INNER, {}).get("routes", []))
     # Keep offline destinations on the original VPN, never on a public proxy.
@@ -222,9 +225,9 @@ def _sync(force):
         previous = json.loads(STATE.read_text())
     state = discover(manager.dc, store.list_channels(), previous, force=force)
     # Only a routing change should reload Mihomo or touch the persisted route table.
-    routing = state.copy()
-    if INNER in state:
-        routing[INNER] = {k: state[INNER][k] for k in ("name", "routes", "networks", "forwarding")}
+    routing = {cid: {k: info[k] for k in ("name", "routes", "networks",
+                                         "forwarding" if cid == INNER else "online")}
+               for cid, info in state.items()}
     if routing != current:
         import domain_policy
         domain_policy.resolve.cache_clear()
@@ -249,7 +252,8 @@ def _sync(force):
 
 def status():
     result = {"updated": updated, "channels": {
-        v["name"]: {"id": cid, "online": v["online"], "networks": len(v["networks"])}
+        v["name"]: {"id": cid, "online": v["online"], "running": v.get("running", False),
+                    "networks": len(v["networks"])}
         for cid, v in published.items()}}
     for cid, (name, phase) in progress.copy().items():
         row = result["channels"].setdefault(name, dict(id=cid, online=False, networks=0))
@@ -270,7 +274,22 @@ def status():
                            retry_in=max(0, int(sample.until - time.monotonic())))
     if recovery:
         result["recovery"] = recovery.status
+        if "UniVPN" in result["channels"] and "UniVPN" in stopped(recovery.local):
+            result["channels"]["UniVPN"].update(phase="stopped", online=False)
     return result
+
+
+def recover(dc, *, manual=False):
+    # Serialize the operator action with automatic recovery and route snapshots.
+    with sync_lock:
+        if manual:
+            accelerate()
+            if not recovery or not published or (monitor and INNER in monitor.samples and not monitor.available(INNER)):
+                return {"state": "unavailable"}
+        recovery.tick(dc, published, manual=manual)
+        if manual and recovery.status["state"] == "starting":
+            _sync(True)
+        return recovery.status
 
 
 async def supervise(wake):
@@ -316,7 +335,7 @@ async def reconcile(wake):
             if recovery and (INNER not in monitor.samples or monitor.available(INNER)):
                 restored = published[INNER]["online"] and recovery.status["state"] != "online"
                 if time.monotonic() >= check_at or restored:
-                    await asyncio.to_thread(recovery.tick, manager.dc, published)
+                    await asyncio.to_thread(recover, manager.dc)
                     now = time.monotonic()
                     check_at = now + recovery.options["check_interval"]
                     if recovery.next_try > now:

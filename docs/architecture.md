@@ -21,11 +21,13 @@ Windows 脚本在原规则前加入两条规则。命中的本机或 TUN TCP 交
 
 面板自动读取快照。点「刷新」会调用本地 `POST /api/auto-routes/refresh`，等待通道探测和网关路由同步结束。Windows Clash 的 HTTP rule provider 仍按 30 秒周期更新。探测耗时和提供方缓存会增加延迟。
 
+快照分别报告客户端运行状态和业务可用性。面板按 `running` 显示操作按钮，按 `online` 显示业务状态。手动重连 UniVPN 使用本地 `POST /api/auto-routes/reconnect`，与自动恢复、路由刷新串行执行。面板通过关闭 WSL 子进程的标准输入结束被替代的等待，保留已完成的容器操作。
+
 同一 IP 前缀只保留一条规则。自动生成的拒绝项排在固定规则前，离线通道的固定目标也改为拒绝。aTrust 容器内通过 iptables 的 socket owner 和连接方向限制 SOCKS、HTTP 代理发起的非本机 TCP 连接，只允许走 `utun7`。网关定期检查规则，并将 OUTPUT 末尾连续重复的 aTrust DNS 跳转合并为一条，保留原有过滤链。嵌套容器使用 Linux 策略路由保留直连网段和专用路由，拒绝直连内层网关和走默认路由。
 
 ## 隔离网络测试
 
-完成镜像构建后，在 WSL 的仓库目录执行 `uv run --no-project --with docker==7.1.0 python tests/network.py`。测试在独立的 Docker 内部网络中使用本地 Chromium 和网关镜像，不挂载个人配置或会话。它会切换模拟隧道与普通接口、启动真实 Dante 并触发熔断、检查嵌套路由与 DNS 限制，结束时移除测试容器和网络。Windows 整机睡眠需单独手动验证，观察面板唤醒日志与各通道恢复时间。
+完成镜像构建后，在 WSL 的仓库目录执行 `uv run --no-project --with docker==7.1.0 python tests/network.py`。测试在独立的 Docker 内部网络中使用本地 Chromium 和网关镜像，不挂载个人配置或会话。它会模拟证书预检结果并验证子容器重连、停止与启动，切换模拟隧道与普通接口、启动真实 Dante 并触发熔断、检查嵌套路由与 DNS 限制，结束时移除测试容器和网络。Windows 整机睡眠需单独手动验证，观察面板唤醒日志与各通道恢复时间。
 
 - **域名**。对配置后缀内的目标，在对应容器内查询 aTrust 的 DNS，读取该次 A 记录响应的 `dt` 分类。隧道响应经该容器 SOCKS 连接，保留客户端自己的 fake IP 语义。明确的 `outer` 经 `host.docker.internal:22812` 返回原 Clash 规则。缺少可识别决策时终止连接。分类只看主机名，不解密业务 TLS。
 - **IP**。自动读取 VPN 网卡 IPv4 路由，扣除回环、WSL 已连接网络、Docker 网络、CGNAT、fake IP 池和显式排除网段。忽略默认路由。更长的前缀优先，同前缀优先 UniVPN，两个同级 aTrust 同时声明相同前缀时拒绝。固定规则在相同匹配精度下优先。

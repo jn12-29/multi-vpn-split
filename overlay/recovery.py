@@ -89,7 +89,7 @@ class Recovery:
         self.next_try = time.monotonic() + delay
         self.report(reason, attempt=self.attempts, retry_at=int(time.time() + delay))
 
-    def tick(self, dc, snapshot):
+    def tick(self, dc, snapshot, *, manual=False):
         import docker
         import init_nested
 
@@ -98,7 +98,7 @@ class Recovery:
             self.reset()
             self.awaiting_service = False
             return self.report("stopped")
-        if not self.options["enabled"]:
+        if not manual and not self.options["enabled"]:
             return self.report("disabled")
         if self.blocked:
             return self.report("certificate_changed")
@@ -122,7 +122,7 @@ class Recovery:
         if (running and "started_at" in inner
                 and inner["started_at"] != datetime.fromisoformat(state["StartedAt"]).timestamp()):
             return self.report("starting")
-        if inner["online"] and running:
+        if not manual and inner["online"] and running:
             self.reset()
             self.awaiting_service = False
             self.healthy = True
@@ -136,10 +136,13 @@ class Recovery:
         if not running and state["Status"] not in ("exited", "created"):
             return self.report("unavailable")
         now = time.monotonic()
-        reason = "tunnel_lost"
+        reason = "manual" if manual else "tunnel_lost"
         if not inner["tunnel"]:
             self.stale_since = None
-        if running and inner["tunnel"]:
+        if manual:
+            self.attempts = 0
+            self.next_try = 0
+        elif running and inner["tunnel"]:
             self.offline_since = None
             failure = self.failure(dc, host, inner, now)
             if not failure:
@@ -156,7 +159,7 @@ class Recovery:
             if not self.healthy:
                 # Preserve the login window. No more restarts until a confirmed session.
                 return self.report("waiting_tunnel" if inner.get("authenticated") else "login_required")
-        if running and now < self.cooldown_until:
+        if not manual and running and now < self.cooldown_until:
             return self.report("restart_cooldown", reason=reason, retry_at=int(time.time() + self.cooldown_until - now))
         if now < self.next_try:
             return

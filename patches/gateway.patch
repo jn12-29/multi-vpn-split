@@ -214,7 +214,7 @@ index 97d8b70..288d0f9 100644
 +    if (runtime == "byo" or resume_client) and ch.get("container_id"):
          try: manager.start(cid)
          except Exception as e:
-@@ -827,6 +858,27 @@ def api_proxies():
+@@ -827,6 +858,34 @@ def api_proxies():
      return {"proxies": manager.proxies()}
  
  
@@ -237,6 +237,13 @@ index 97d8b70..288d0f9 100644
 +    auto_routes.accelerate()
 +    auto_routes.sync(force=True)
 +    return auto_routes.status()
++
++
++@app.post("/api/auto-routes/reconnect")
++def reconnect_nested(req: Request):
++    if not auto_routes.ENABLED or req.url.hostname != "127.0.0.1" or req.headers.get("content-type") != "application/json":
++        raise HTTPException(403)
++    return auto_routes.recover(manager.dc, manual=True)
 +
 +
  @app.get("/clash/vpn-rules.yaml", response_class=PlainTextResponse)

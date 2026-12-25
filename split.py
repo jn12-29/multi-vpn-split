@@ -269,7 +269,12 @@ class Gateway:
         if self.open_browser and shutil.which("rundll32.exe"):
             subprocess.run(["rundll32.exe", "url.dll,FileProtocolHandler", url], check=False)
 
-    def ensure_channels(self, cfg, current=None):
+    def stop_client(self, cid):
+        result = self.api(f"channels/{cid}/stop", {})
+        if result.get("stop_pending"):
+            raise RuntimeError("Stop pending. Check the dashboard before retrying.")
+
+    def ensure_channels(self, cfg, current=None, *, reconnect=None):
         if current is None:
             current = {c["name"]: c for c in self.wait()}
         ids = {}
@@ -282,12 +287,16 @@ class Gateway:
                 item = self.api("channels", desired)
             elif any(item[k] != v for k, v in desired.items()):
                 raise ValueError(f"Saved channel {name} differs. Review it in the dashboard.")
-            elif item["status"] in ("error", "stopped", "down"):
+            elif item["status"] in ("error", "stopped", "down") or name == reconnect:
+                if name == reconnect and item["status"] not in ("stopped", "down"):
+                    print("Reconnecting client", flush=True)
+                    self.stop_client(item["id"])
                 self.api(f"channels/{item['id']}/start?reuse=true", {})
             ids[name] = item["id"]
         return ids
 
-    def up(self, cfg, names=None, *, resume=False):
+    def up(self, cfg, names=None, *, resume=False, reconnect=False, panel_wait=False):
+        target = names[0] if reconnect else None
         local = STATE / "local"
         stopped = recovery.stopped(local)
         if resume:
@@ -315,6 +324,8 @@ class Gateway:
                 return
             plan = select_channels(cfg, names)
             ids = self.ensure_channels(plan, current)
+        elif reconnect:
+            ids = self.ensure_channels(plan, reconnect=target)
         else:
             ids = self.ensure_channels(plan)
         inner = plan.get("nested")
@@ -323,6 +334,7 @@ class Gateway:
         start = time.monotonic()
         nested_start = None
         last_state = None
+        waiting = False
         snapshot = self.api("auto-routes/refresh", {})
         while time.monotonic() - start < 600:
             status = snapshot["channels"]
@@ -337,7 +349,15 @@ class Gateway:
                     opened.add(name)
             if inner and status.get(inner["parent"], {}).get("online"):
                 if nested_start is None:
-                    # The gateway owns all starts when automatic recovery is enabled.
+                    if target == "UniVPN" and status.get("UniVPN", {}).get("running"):
+                        print("Reconnecting nested client", flush=True)
+                        result = self.api("auto-routes/reconnect", {})
+                        if result["state"] != "starting":
+                            print("UniVPN recovery:", result["state"], flush=True)
+                            raise RuntimeError("UniVPN reconnect blocked: " + result["state"])
+                        snapshot = self.api("auto-routes")
+                        nested_start = time.monotonic()
+                        continue
                     action = ["create"] if automatic else ["up", "-d"]
                     compose(*action, "--pull", "never", "univpn",
                             parent="vpn-" + ids[inner["parent"]], check=True)
@@ -374,7 +394,16 @@ class Gateway:
                 if "clash_port" in cfg["local"]:
                     verify_clash(plan)
                 return
-            time.sleep(3)
+            if panel_wait:
+                import select
+                if not waiting:
+                    print("Waiting for channels", flush=True)
+                    waiting = True
+                if select.select([sys.stdin], [], [], 3)[0]:
+                    # The panel has queued another operation. Leave running clients alone.
+                    return
+            else:
+                time.sleep(3)
             snapshot = self.api("auto-routes")
         raise RuntimeError("Timed out waiting for VPNs. Check the dashboard and internal probes.")
 
@@ -388,24 +417,28 @@ class Gateway:
             compose("stop", "univpn", check=True)
         for item in self.api("channels"):
             if (not names or item["name"] in selected) and item["status"] != "stopped":
-                result = self.api(f"channels/{item['id']}/stop", {})
-                if result.get("stop_pending"):
-                    raise RuntimeError("Stop pending. Check the dashboard before retrying.")
+                self.stop_client(item["id"])
         if not names:
             compose("stop", "app", "mihomo", check=True)
+        else:
+            self.api("auto-routes/refresh", {})
 
 
 def main():
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "status", "panel", "clash", "verify", "stop", "network"])
+    parser.add_argument("action", choices=["init", "check", "test", "build", "up", "reconnect", "status",
+                                          "panel", "clash", "verify", "stop", "network"])
     parser.add_argument("--config", type=Path, default=CONFIG)
-    parser.add_argument("--channel", action="append", help="Channel to start, stop or verify. Repeat as needed.")
+    parser.add_argument("--channel", action="append", help="Channel to start, reconnect, stop or verify.")
     parser.add_argument("--resume", action="store_true", help="Leave explicitly stopped channels off at sign-in.")
     parser.add_argument("--no-browser", action="store_true", help="Print login links for the caller to open.")
+    parser.add_argument("--panel-wait", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
-    if args.channel and args.action not in ("up", "stop", "verify"):
-        parser.error("--channel only applies to up, stop and verify")
+    if args.channel and args.action not in ("up", "reconnect", "stop", "verify"):
+        parser.error("--channel only applies to up, reconnect, stop and verify")
+    if args.action == "reconnect" and len(args.channel or []) != 1:
+        parser.error("reconnect requires exactly one --channel")
     if args.resume and (args.action != "up" or args.channel):
         parser.error("--resume requires up without --channel")
     if args.action == "init":
@@ -417,7 +450,7 @@ def main():
     if args.action == "test":
         return sources.test()
     cfg = tomllib.loads(args.config.read_text())
-    validate(cfg, live=args.action == "up")
+    validate(cfg, live=args.action in ("up", "reconnect"))
     gateway = Gateway(cfg["local"]["ui_port"], open_browser=not args.no_browser)
     if args.action == "check":
         print(f"Valid configuration: {len(cfg['channels'])} aTrust, nested={'nested' in cfg}")
@@ -429,8 +462,9 @@ def main():
         print(clash(cfg), end="")
     elif args.action == "build":
         sources.build(cfg, STATE)
-    elif args.action == "up":
-        gateway.up(cfg, args.channel, resume=args.resume)
+    elif args.action in ("up", "reconnect"):
+        gateway.up(cfg, args.channel, resume=args.resume, reconnect=args.action == "reconnect",
+                   panel_wait=args.panel_wait)
     elif args.action == "verify":
         if "clash_port" not in cfg["local"]:
             raise ValueError("Set local.clash_port to the Clash mixed port first")

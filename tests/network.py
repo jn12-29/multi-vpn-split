@@ -2,7 +2,9 @@
 from contextlib import ExitStack
 from pathlib import Path
 import sys
+import tempfile
 import time
+from unittest.mock import Mock, patch
 import uuid
 
 import docker
@@ -12,6 +14,49 @@ sys.path[:0] = [str(root), str(root / "overlay")]
 from init_nested import NETWORK_POLICY
 from limits import options
 from protection import Monitor, run
+from recovery import Recovery, set_stopped
+
+
+def lifecycle(start):
+    """Exercise Docker operations without a vendor process, real profile or external gateway."""
+    image = "mvsplit/gateway:local"
+    parent = start(image, "sleep", "300")
+    child = start(image, "sleep", "300", environment={"PARENT_HOST": "vpn-campus"})
+    peer = start(image, "sleep", "300")
+    def boot(client):
+        client.reload()
+        return client.attrs["State"]["StartedAt"]
+
+    original = [boot(c) for c in (parent, child, peer)]
+    dc = Mock()
+    dc.containers.get.side_effect = {"mvsplit-univpn-1": child}.__getitem__
+    snapshot = {"campus": dict(name="Campus", online=True),
+                "univpn": dict(name="UniVPN", online=True, tunnel=True)}
+    with tempfile.TemporaryDirectory() as folder, patch("init_nested.verify_gateway") as check:
+        local = Path(folder)
+        recovery = Recovery(dict(parent="Campus"), {}, local)
+        recovery.cooldown_until = time.monotonic() + 600
+        check.return_value = False
+        recovery.tick(dc, snapshot, manual=True)
+        assert recovery.status["state"] == "certificate_changed" and boot(child) == original[1]
+        check.return_value = True
+        recovery = Recovery(dict(parent="Campus"), {}, local)
+        recovery.cooldown_until = time.monotonic() + 600
+        recovery.tick(dc, snapshot, manual=True)
+        assert recovery.status["state"] == "starting" and boot(child) != original[1]
+        set_stopped(local, {"UniVPN"})
+        child.stop(timeout=1)
+        child.reload()
+        snapshot["univpn"].update(online=False, tunnel=False)
+        recovery.tick(dc, snapshot)
+        child.reload()
+        assert recovery.status["state"] == "stopped" and child.status == "exited"
+        set_stopped(local, set())
+        recovery.tick(dc, snapshot)
+        child.reload()
+        assert child.status == "running"
+        assert boot(parent) == original[0] and boot(peer) == original[2]
+        print("PASS: isolated manual restart, certificate refusal, persistent stop and start")
 
 
 def main():
@@ -20,13 +65,15 @@ def main():
         network = dc.networks.create("mvsplit-test-" + uuid.uuid4().hex[:10], internal=True)
         stack.callback(network.remove)
 
-        def start(image, entry, *args):
+        def start(image, entry, *args, environment=None):
             client = dc.containers.run(image, list(args), entrypoint=entry, detach=True,
+                                       environment=environment,
                                        network=network.name, cap_add=["NET_ADMIN"])
             stack.callback(client.remove, force=True)
             client.reload()
             return client
 
+        lifecycle(start)
         server = start("mvsplit/gateway:local", "python", "-m", "http.server", "8000", "--directory", "/tmp")
         host = server.attrs["NetworkSettings"]["Networks"][network.name]["IPAddress"]
         client = start("mvsplit/atrust-chromium:2.5.16.20", "sleep", "300")

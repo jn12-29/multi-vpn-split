@@ -192,11 +192,12 @@ def test_nested_requires_parent_and_probe(monkeypatch):
     monkeypatch.setattr(ar, "read_routes", lambda dc, name, device: ["192.0.2.0/24"])
     monkeypatch.setattr(channel_state, "sample", lambda cid, fresh: {"connected": True})
     campus = dict(name="Campus", routing_enabled=True, id="a")
-    assert not ar.discover(None, [], {})[ar.INNER]["online"]
     monkeypatch.setattr(manager, "_probe_once", lambda ch: (False, None))
     dc = Mock()
     monkeypatch.setattr(ar, "health", ar.Health())
     dc.containers.get.return_value.attrs = {"State": {"Running": True, "StartedAt": "2026-01-01T00:00:00Z"}}
+    orphan = ar.discover(dc, [], {})[ar.INNER]
+    assert orphan["running"] and not orphan["online"] and not orphan["forwarding"] and not ar.desktop_ready
     dc.containers.get.return_value.ports = {}
     state = ar.discover(dc, [campus], {})
     assert not state[ar.INNER]["online"] and state[ar.INNER]["forwarding"]
@@ -283,12 +284,80 @@ def loop(monkeypatch, tmp_path):
     ctl = recovery.Recovery({"parent": "Campus", "gateway": "192.0.2.51", "port": 4443},
                             {"retry_intervals": [5, 15]}, tmp_path)
 
-    def step(seconds=0):
+    def step(seconds=0, *, manual=False):
         clock.return_value += seconds
-        ctl.tick(dc, snapshot)
+        ctl.tick(dc, snapshot, manual=manual)
         return ctl.status["state"]
 
     return ctl, step, snapshot, container, check
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_manual_reconnect_bypasses_timers_even_when_online(loop, automatic):
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    snapshot["univpn"].update(tunnel=True, online=True)
+    ctl.options["enabled"] = automatic
+    ctl.cooldown_until = ctl.next_try = 900
+    assert step(manual=True) == "starting"
+    check.assert_called_once_with("vpn-a", ctl.nested)
+    client.restart.assert_called_once_with(timeout=10)
+    assert ctl.awaiting_service
+    assert ctl.options["enabled"] is automatic
+    snapshot["univpn"]["online"] = False
+    assert step(200) == ("probe_failed" if automatic else "disabled")
+    client.restart.assert_called_once()
+
+
+def test_manual_reconnect_respects_stop_parent_and_pin(loop):
+    import recovery
+    ctl, step, snapshot, client, check = loop
+    client.attrs["State"]["Status"] = "running"
+    recovery.set_stopped(ctl.local, {"UniVPN"})
+    assert step(manual=True) == "stopped"
+    recovery.set_stopped(ctl.local, set())
+    snapshot["a"]["online"] = False
+    assert step(manual=True) == "waiting_parent"
+    snapshot["a"]["online"] = True
+    check.assert_not_called()
+    check.side_effect = [TimeoutError(), False]
+    assert step(manual=True) == "gateway_unreachable"
+    assert step(manual=True) == "certificate_changed"
+    client.restart.assert_not_called()
+
+
+def test_manual_reconnect_during_resource_isolation(monkeypatch):
+    monitor = Mock(samples={ar.INNER: Mock()})
+    monitor.available.return_value = False
+    ctl = Mock()
+    monkeypatch.setattr(ar, "monitor", monitor)
+    monkeypatch.setattr(ar, "recovery", ctl)
+    monkeypatch.setattr(ar, "published", {ar.INNER: {}})
+    assert ar.recover(Mock(), manual=True)["state"] == "unavailable"
+    ctl.tick.assert_not_called()
+
+
+def test_reconnect_endpoint_requires_local_json_and_updates_snapshot(monkeypatch):
+    import main
+    from fastapi import HTTPException
+    request = Mock(headers={"content-type": "application/json"})
+    request.url.hostname = "127.0.0.1"
+    ctl = Mock(status={"state": "starting"})
+    monkeypatch.setattr(ar, "ENABLED", True)
+    monkeypatch.setattr(ar, "recovery", ctl)
+    monkeypatch.setattr(ar, "published", {ar.INNER: dict(running=True)})
+    sync = Mock()
+    monkeypatch.setattr(ar, "_sync", sync)
+    assert main.reconnect_nested(request) == {"state": "starting"}
+    ctl.tick.assert_called_once_with(main.manager.dc, ar.published, manual=True)
+    sync.assert_called_once_with(True)
+    for host, content in [("localhost.example", "application/json"), ("127.0.0.1", "text/plain")]:
+        request.url.hostname = host
+        request.headers["content-type"] = content
+        with pytest.raises(HTTPException) as error:
+            main.reconnect_nested(request)
+        assert error.value.status_code == 403
+    assert ctl.tick.call_count == 1
 
 
 def test_wait_for_parent_and_gateway_with_backoff(loop):

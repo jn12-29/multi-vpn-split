@@ -3,7 +3,7 @@ from pathlib import Path
 import tempfile
 import tomllib
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, patch, call
 
 import init_nested
 import provision
@@ -55,6 +55,17 @@ class SettingsTests(unittest.TestCase):
         self.assertIn("vpn.campus.example", js)
         self.assertNotIn("__SPLIT_SETTINGS__", js)
         self.assertNotIn("jump.research.example", js)
+
+    def test_panel_can_end_passive_wait_without_stopping_channels(self):
+        gateway = split.Gateway(22810)
+        gateway.ensure_channels = Mock(return_value={"Research": "r"})
+        gateway.api = Mock(return_value={"channels": {"Research": {"online": False}}})
+        with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), \
+                patch("split.prepare", return_value=False), patch("split.compose") as compose, \
+                patch("select.select", return_value=([object()], [], [])):
+            gateway.up(self.config, ["Research"], panel_wait=True)
+        compose.assert_called_once_with("up", "-d", "app", check=True)
+        gateway.api.assert_called_once_with("auto-routes/refresh", {})
 
     def test_no_ambiguous_suffix(self):
         self.config["channels"][0]["suffix"] = "lab.research.example"
@@ -108,7 +119,7 @@ class SettingsTests(unittest.TestCase):
         gateway.wait = Mock(return_value=[])
         gateway.api = Mock(side_effect=[
             [dict(name="Campus", id="a", status="running"), dict(name="Research", id="b", status="running")],
-            {}, {"channels": {"Research": {"online": True}}}])
+            {}, {}, {"channels": {"Research": {"online": True}}}])
         gateway.ensure_channels = Mock(return_value={"Research": "b"})
         with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), \
                 patch("split.prepare", return_value=False), patch("split.compose") as compose:
@@ -116,7 +127,7 @@ class SettingsTests(unittest.TestCase):
             local.mkdir()
             gateway.stop(self.config, ["Campus"])
             compose.assert_called_once_with("stop", "univpn", check=True)
-            gateway.api.assert_called_with("channels/a/stop", {})
+            gateway.api.assert_has_calls([call("channels/a/stop", {}), call("auto-routes/refresh", {})])
             self.assertEqual(split.recovery.stopped(local), {"Campus", "UniVPN"})
             gateway.up(self.config, resume=True)
             self.assertEqual(split.channel_names(gateway.ensure_channels.call_args.args[0]), {"Research"})
@@ -217,6 +228,53 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(gateway.ensure_channels(self.config), {"Campus": "a", "Research": "b"})
         gateway.api.assert_called_once()
         self.assertEqual(gateway.api.call_args.args[1]["vpn_type"], "atrust")
+
+    def test_reconnect_one_client_reuses_volume_and_aborts_pending_stop(self):
+        gateway = split.Gateway(22810)
+        ch = self.config["channels"][0]
+        plan = split.select_channels(self.config, [ch["name"]])
+        gateway.wait = Mock(return_value=[dict(id="a", name=ch["name"], status="logged_in",
+            vpn_type="atrust_chromium", server=ch["server"], probe_url=ch["probe"])])
+        gateway.api = Mock(return_value={})
+        gateway.ensure_channels(plan, reconnect=ch["name"])
+        self.assertEqual(gateway.api.call_args_list,
+                         [call("channels/a/stop", {}), call("channels/a/start?reuse=true", {})])
+        gateway.api = Mock(return_value={"stop_pending": True})
+        with self.assertRaises(RuntimeError):
+            gateway.ensure_channels(plan, reconnect=ch["name"])
+        gateway.api.assert_called_once_with("channels/a/stop", {})
+
+    def test_nested_reconnect_waits_for_configured_parent_and_new_service(self):
+        self.config["nested"] = self.inner
+        self.inner["parent"] = "Research"
+        gateway = split.Gateway(22810)
+        gateway.ensure_channels = Mock(return_value={"Research": "b"})
+        def status(parent, child):
+            return {"channels": {"Research": {"online": parent},
+                                 "UniVPN": {"running": True, "online": child}}}
+        gateway.api = Mock(side_effect=[status(False, False), status(True, True), {"state": "starting"},
+                                       status(True, False), status(True, True)])
+        with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), \
+                patch("split.prepare", return_value=False), patch("split.compose") as compose, \
+                patch("split.time.sleep"), patch("split.subprocess.check_output", return_value="running 0"):
+            gateway.up(self.config, ["UniVPN"], reconnect=True)
+            compose.assert_called_once_with("up", "-d", "app", check=True)
+        self.assertEqual(gateway.api.call_args_list, [call("auto-routes/refresh", {}), call("auto-routes"),
+                         call("auto-routes/reconnect", {}), call("auto-routes"), call("auto-routes")])
+        plan = gateway.ensure_channels.call_args.args[0]
+        self.assertEqual(split.channel_names(plan), {"Research", "UniVPN"})
+
+    def test_stopping_nested_leaves_parent_running(self):
+        self.config["nested"] = self.inner
+        gateway = split.Gateway(22810)
+        gateway.api = Mock(side_effect=[[dict(name="Campus", id="a", status="running")], {}])
+        with tempfile.TemporaryDirectory() as folder, patch("split.STATE", Path(folder)), patch("split.compose") as compose:
+            local = Path(folder) / "local"
+            local.mkdir()
+            gateway.stop(self.config, ["UniVPN"])
+            self.assertEqual(split.recovery.stopped(local), {"UniVPN"})
+            compose.assert_called_once_with("stop", "univpn", check=True)
+            self.assertEqual(gateway.api.call_args_list, [call("channels"), call("auto-routes/refresh", {})])
 
     def test_stopped_channel_requests_same_container(self):
         gateway = split.Gateway(22810)

@@ -32,7 +32,16 @@
 
 ## 日常使用
 
-打开开始菜单中的 **VPN Hub**，点「全部启动」或单条「启动」。选择 UniVPN 会先启动或复用父通道。关闭窗口不会断开连接。「在线」来自隧道和路由探测，「Clash 已验证」表示面板本次运行期间通过了实际服务验证。
+打开开始菜单中的 **VPN Hub**。每条通道按照客户端运行状态显示「启动」或「立即重连」。关闭窗口不会断开连接。
+
+| 操作 | 结果 |
+| --- | --- |
+| 启动 / 全部启动 | 复用已经运行的客户端。选择 UniVPN 会先启动或复用其父通道 |
+| 立即重连 | 中断所选客户端的现有连接，复用原容器和配置卷。重连父通道会暂时影响下级连接。重连 UniVPN 先校验父通道、网关和已配置的证书指纹，跳过自动恢复等待和重启冷却 |
+| 停止 | 保留配置和会话卷并记住停用选择。停止父通道会先停止 UniVPN，单独停止 UniVPN 不影响父通道 |
+| 登录 | 打开客户端桌面，供人工认证或查看客户端提示 |
+
+等待认证或恢复时，可直接选择另一项通道操作。面板会结束上一次等待，已启动的容器继续运行。「在线」来自隧道和路由探测，「Clash 已验证」表示面板本次运行期间通过了实际服务验证。
 
 「刷新」会立即重新探测通道并同步网关路由。「验证分流」会经 Windows Clash 访问配置的内网服务。登录后显示「等待代理或内网服务恢复」时，先点「刷新」，无需重复登录。面板日志位置见[故障排查](docs/troubleshooting.md)。
 
@@ -44,6 +53,7 @@ UniVPN 主探测失败时，只要父通道在线、隧道路由和出口保护�
 python3 split.py up --channel Research
 python3 split.py up --channel Campus --channel Research
 python3 split.py up --channel UniVPN
+python3 split.py reconnect --channel UniVPN
 python3 split.py verify --channel UniVPN
 python3 split.py status
 python3 split.py stop --channel UniVPN

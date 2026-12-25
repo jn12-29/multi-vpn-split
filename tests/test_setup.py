@@ -105,8 +105,9 @@ class ShellTests(unittest.TestCase):
                 patch.object(Panel, "worker") as worker, patch("webbrowser.open") as browser, \
                 patch.object(root, "deiconify"), patch.object(root, "after"):
             panel = Panel(root)
-            panel.populate(dict(port=22810, verify=True, channels=[dict(name="PrivateSite"), dict(name="UniVPN")]))
-            row = dict(id="private-id", phase="checking_proxy", networks=1, online=False)
+            panel.populate(dict(port=22810, verify=True, channels=[dict(name="PrivateSite"),
+                                dict(name="UniVPN", parent="PrivateSite")]))
+            row = dict(id="private-id", phase="checking_proxy", networks=1, online=False, running=True)
             data = dict(updated=time.time(), channels={"PrivateSite": row, "UniVPN": dict(id="univpn")})
             panel.refresh.invoke()
             panel.render(data)
@@ -118,13 +119,47 @@ class ShellTests(unittest.TestCase):
             self.assertEqual(panel.refresh["state"], "normal")
             self.assertIn("检查代理", panel.rows["PrivateSite"][0]["text"])
             self.assertEqual(panel.rows["UniVPN"][2]["state"], "disabled")
-            data["channels"]["UniVPN"].update(tunnel=True, forwarding=True, authenticated=True,
+            self.assertEqual(panel.rows["UniVPN"][3]["text"], "启动")
+            self.assertEqual(panel.rows["UniVPN"][4]["state"], "disabled")
+            self.assertEqual(panel.rows["PrivateSite"][3]["text"], "立即重连")
+            with patch.object(panel, "run") as run:
+                panel.rows["UniVPN"][3].invoke()
+                run.assert_called_once_with("up", "UniVPN")
+            data["channels"]["UniVPN"].update(tunnel=True, forwarding=True, authenticated=True, running=True,
                 started_at=1, stages_s=dict(auth=2, tunnel_observed=4))
             data["recovery"] = dict(state="unresponsive", retry_at=time.time() + 120)
             panel.render(data)
             self.assertIn("多项探测失败", panel.rows["UniVPN"][0]["text"])
             self.assertIn("自动重连", panel.rows["UniVPN"][1]["text"])
             self.assertIn("认证成功", panel.log.get("1.0", "end-1c"))
+            self.assertEqual(panel.rows["UniVPN"][3]["text"], "立即重连")
+            with patch.object(panel, "run") as run, patch("tkinter.messagebox.askokcancel", return_value=False) as ask:
+                panel.rows["PrivateSite"][4].invoke()
+                self.assertIn("同时停止 UniVPN", ask.call_args.args[1])
+                run.assert_not_called()
+                ask.return_value = True
+                panel.rows["UniVPN"][3].invoke()
+                run.assert_called_once_with("reconnect", "UniVPN")
+                panel.rows["UniVPN"][4].invoke()
+                run.assert_called_with("stop", "UniVPN")
+            panel.run("stop", "UniVPN")
+            worker.assert_called_with(panel.execute, "stop", "UniVPN")
+            panel.render(data)
+            self.assertEqual(panel.rows["UniVPN"][4]["state"], "disabled")
+            panel.done()
+            self.assertIn("已停止", panel.message["text"])
+            panel.render(data)
+            panel.run("up")
+            from io import StringIO
+            pipe = StringIO()
+            panel.waiting(pipe)
+            panel.rows["UniVPN"][3].invoke()
+            self.assertTrue(pipe.closed)
+            self.assertEqual(panel.queued, ("reconnect", "UniVPN"))
+            panel.done()
+            worker.assert_called_with(panel.execute, "reconnect", "UniVPN")
+            panel.done()
+            panel.render(data)
             url = panel.url + "channel.html?id=private-id#login"
             panel.progress("Sign in: " + url)
             panel.progress("Sign in: " + url)

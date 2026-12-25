@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from tkinter import messagebox
 import webbrowser
 
 from split import Gateway, ROOT
@@ -28,6 +29,8 @@ PHASES = {
     "online": "在线", "offline": "未连接", "unknown": "状态未知",
 }
 MESSAGES = {
+    "Reconnecting client": "正在重启所选客户端，保留会话卷",
+    "Reconnecting nested client": "正在通过父通道预检网关和证书，随后重启子通道",
     "Waiting for Docker in WSL...": "等待 WSL 中的 Docker 引擎和 Compose…",
     "WSL Docker ready": "WSL 中的 Docker 已就绪",
     "WSL Docker unavailable. Check Docker Desktop WSL integration and Docker Compose.":
@@ -128,6 +131,8 @@ class Panel:
         root.resizable(True, False)
         self.events = queue.Queue()
         self.rows = {}
+        self.parents = {}
+        self.running = set()
         self.phases = {}
         self.opened = set()
         self.selected = None
@@ -138,6 +143,8 @@ class Panel:
         self.polling = False
         self.refresh_pending = False
         self.busy = False
+        self.waiter = None
+        self.queued = None
         self.gateway = None
         top = tk.Frame(root, bg=BG)
         top.pack(fill="x")
@@ -225,6 +232,7 @@ class Panel:
             label(row, name, size=12, bold=True).grid(row=0, column=0, sticky="w")
             desc = "aTrust · Chromium" if ch.get("chromium") else "aTrust"
             if "parent" in ch:
+                self.parents[name] = ch["parent"]
                 desc = "经 " + ch["parent"] + " 接入"
             label(row, desc, MUTED, 9, width=23).grid(row=1, column=0, sticky="w")
             status = label(row, "正在查询", MUTED, bold=True, width=22)
@@ -234,9 +242,13 @@ class Panel:
             login = button(row, "登录", None, link=True)
             login.config(state="disabled")
             login.grid(row=0, column=2, rowspan=2, padx=(0, 12))
-            start = button(row, "启动", lambda n=name: self.run("up", n))
+            start = button(row, "启动", lambda n=name: self.operate(n))
+            start.config(width=8, padx=5)
             start.grid(row=0, column=3, rowspan=2)
-            self.rows[name] = (status, routes, login, start)
+            stop = button(row, "停止", lambda n=name: self.operate(n, stop=True), link=True)
+            stop.config(fg=RED, state="disabled")
+            stop.grid(row=0, column=4, rowspan=2, padx=(10, 0))
+            self.rows[name] = (status, routes, login, start, stop)
         self.start.config(state="normal")
         self.refresh.config(state="normal")
         self.root.update_idletasks()
@@ -244,7 +256,7 @@ class Panel:
         if self.background:
             self.run("up")
         else:
-            self.message.config(text="选择一条通道或全部启动")
+            self.message.config(text="启动未连接的通道，或立即重连运行中的客户端")
         self.poll()
 
     def copy_url(self):
@@ -303,9 +315,13 @@ class Panel:
         fresh = data and time.time() - data["updated"] < 90
         count = 0
         recovery = data.get("recovery", {}) if fresh else {}
-        for name, (status, routes, login, _) in self.rows.items():
+        self.running.clear()
+        for name, (status, routes, login, start, stop) in self.rows.items():
             item = data["channels"].get(name, {}) if data else {}
             phase = item.get("phase", "offline") if fresh else "unknown"
+            if fresh and (item.get("running") or item.get("online")):
+                self.running.add(name)
+            start.config(text="立即重连" if name in self.running else "启动")
             if fresh and item.get("online"):
                 phase = "online"
                 count += 1
@@ -321,7 +337,7 @@ class Panel:
             else:
                 self.verified.pop(name, None)
                 routes.config(text="")
-                if name == "UniVPN" and phase != "cooldown" and recovery.get("state") in RECOVERY:
+                if name == "UniVPN" and phase not in ("cooldown", "stopped") and recovery.get("state") in RECOVERY:
                     phase = recovery["state"]
                 if item.get("tunnel") and phase in ("offline", "starting", "login_required", "disabled"):
                     phase = "probe_failed"
@@ -350,14 +366,15 @@ class Panel:
                         f"{label} {stages[key]:g}s" for key, label in (
                             ("auth", "认证成功"), ("tunnel_observed", "检测到隧道"),
                             ("service_observed", "业务可用")) if key in stages), name)
-            if item.get("id") and (name != "UniVPN" or item.get("desktop")):
+            if name in self.running and item.get("id") and (name not in self.parents or item.get("desktop")):
                 path = "local/univpn" if name == "UniVPN" else f"channel.html?id={item['id']}#login"
                 login.config(state="normal", command=lambda p=path: self.open_login(self.url + p))
             else:
                 login.config(state="disabled")
+        self.update_controls()
         summary = f"{count} / {len(self.rows)} 在线" if fresh else "等待路由更新" if data else "管理台未就绪"
         self.summary.config(text=summary, fg=GREEN if count == len(self.rows) else MUTED)
-        if self.busy and self.action == "up":
+        if self.busy and self.action in ("up", "reconnect"):
             phases = [phase for name, phase in self.phases.items() if not self.selected or name == self.selected]
             for phase in ("syncing_routes", "checking_proxy", "recovering_proxy", "waiting_login"):
                 if phase in phases:
@@ -376,8 +393,36 @@ class Panel:
 
     def set_busy(self, busy):
         self.busy = busy
-        for control in [self.start, self.check, *(row[3] for row in self.rows.values())]:
-            control.config(state="disabled" if busy or not self.gateway else "normal")
+        self.update_controls()
+
+    def update_controls(self):
+        for control in (self.start, self.check):
+            control.config(state="disabled" if self.busy or not self.gateway else "normal")
+        locked = self.busy and not self.waiter
+        for name, row in self.rows.items():
+            active = name in self.running or any(self.parents.get(child) == name for child in self.running)
+            row[3].config(state="disabled" if locked else "normal")
+            row[4].config(state="normal" if active and not locked else "disabled")
+
+    def operate(self, name, stop=False):
+        action = "stop" if stop else "reconnect" if name in self.running else "up"
+        children = [child for child, parent in self.parents.items() if parent == name]
+        if stop or action == "reconnect" and (children or self.phases.get(name) == "online"):
+            verb = "停止" if stop else "立即重连"
+            note = f"{verb} {name} 将中断该通道上的连接。"
+            if children:
+                note += "\n" + ("同时停止 " if stop else "重连期间暂时影响 ") + "、".join(children) + "。"
+            if not messagebox.askokcancel(verb + " " + name, note, parent=self.root, default="cancel"):
+                return
+        if self.waiter:
+            # Wake the passive CLI wait. Do not kill WSL or interrupt a Docker mutation.
+            self.queued = (action, name)
+            self.waiter.close()
+            self.waiter = None
+            self.update_controls()
+            self.message.config(text="结束上一次等待，准备执行所选操作…")
+        else:
+            self.run(action, name)
 
     def run(self, action, name=None):
         self.set_busy(True)
@@ -386,34 +431,47 @@ class Panel:
         self.opened.clear()
         if name:
             self.verified.pop(name, None)
+            for child, parent in self.parents.items():
+                if name == parent:
+                    self.verified.pop(child, None)
         else:
             self.verified.clear()
-        title = ("正在启动 " if action == "up" else "正在验证 ") + (name or "全部通道")
+        verb = {"up": "正在启动", "verify": "正在验证分流", "reconnect": "正在重连", "stop": "正在停止"}[action]
+        title = verb + " " + (name or "全部通道")
+        if action in ("up", "reconnect") and name in self.parents and self.parents[name] not in self.running:
+            title = "先启动父通道 " + self.parents[name]
         self.message.config(text=title, fg=BLUE)
-        self.record("正在启动" if action == "up" else "正在验证分流", name)
+        self.record(verb, name)
         self.worker(self.execute, action, name)
 
     def execute(self, action, name):
-        if action == "up":
+        if action in ("up", "reconnect"):
             prepare_windows()
             self.stream(["cmd.exe", "/d", "/c", "connect.cmd", "--prepare"])
         args = wsl(action, name)
-        if action == "up":
-            args.append("--no-browser")
-        if self.background:
+        if action in ("up", "reconnect"):
+            args.extend(["--no-browser", "--panel-wait"])
+        if self.background and action == "up":
             args.append("--resume")
         self.stream(args)
         self.events.put((self.done,))
 
     def stream(self, args):
         with subprocess.Popen(args, cwd=ROOT, creationflags=subprocess.CREATE_NO_WINDOW,
-                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              stdin=subprocess.PIPE if "--panel-wait" in args else subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                               text=True, encoding="utf-8", errors="replace") as proc:
             for line in proc.stdout:
-                if line.strip():
+                if line.strip() == "Waiting for channels":
+                    self.events.put((self.waiting, proc.stdin))
+                elif line.strip():
                     self.events.put((self.progress, line.strip()))
             if proc.wait():
                 raise subprocess.CalledProcessError(proc.returncode, args)
+
+    def waiting(self, pipe):
+        self.waiter = pipe
+        self.update_controls()
 
     def progress(self, line):
         if line in MESSAGES:
@@ -442,16 +500,31 @@ class Panel:
             self.append_log(line)
 
     def done(self):
+        self.waiter = None
+        if self.queued:
+            action, name = self.queued
+            self.queued = None
+            self.background = False
+            self.record("已结束上一次等待")
+            self.run(action, name)
+            return
         self.record("操作完成")
         if self.background:
             self.closed = True
             self.root.destroy()
             return
         self.set_busy(False)
-        self.message.config(text="所选通道已通过 Clash 验证" if self.verified else "所选通道已就绪", fg=GREEN)
+        if self.action == "stop":
+            note = self.selected + " 已停止"
+        else:
+            note = (self.selected or "所选通道") + (" 已重连" if self.action == "reconnect" else " 已就绪")
+            if self.verified:
+                note += " · Clash 已验证"
+        self.message.config(text=note, fg=GREEN)
         self.poll()
 
     def failed(self, error):
+        self.waiter = self.queued = None
         self.record("操作未完成")
         self.background = False
         self.set_busy(False)
