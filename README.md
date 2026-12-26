@@ -47,6 +47,8 @@
 
 UniVPN 主探测失败时，只要父通道在线、隧道路由和出口保护仍有效，内网流量继续走 UniVPN。失去通道时网关拒绝对应流量，避免回落到公网。每个 VPN 容器都有资源上限。进程数异常时网关会暂停转发并自动复查，详见[断线、唤醒与资源保护](docs/recovery.md)。
 
+Clash 可继续使用 Fake-IP。网关在对应的 aTrust 容器内查询域名，把确认过的隧道地址直接交给 SOCKS。可在[通道设置](docs/configuration.md#隧道-dns)中调整 DNS 服务器、缓存上限和额外的 Fake-IP 网段。
+
 双击 `connect.cmd` 直接启动全部。以下命令在 WSL 项目目录执行。
 
 ```bash

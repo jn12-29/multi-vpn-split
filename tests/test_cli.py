@@ -72,6 +72,16 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             split.validate(self.config)
 
+    def test_dns_options(self):
+        ch = self.config["channels"][0]
+        ch.update(dns_server="10.1.1.1", dns_cache_seconds=0, fake_ip_ranges=["192.0.2.0/24"])
+        split.validate(self.config)
+        for key, value in [("dns_server", "resolver.example"), ("dns_cache_seconds", -1),
+                           ("dns_cache_seconds", False), ("fake_ip_ranges", ["bad"]),
+                           ("fake_ip_ranges", "10.1.1.1/32")]:
+            with self.subTest(key=key), patch.dict(ch, {key: value}), self.assertRaises(ValueError):
+                split.validate(self.config)
+
     def test_panel_metadata(self):
         self.config["nested"] = self.inner
         self.assertEqual(split.panel_info(self.config), {

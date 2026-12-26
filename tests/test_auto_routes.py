@@ -5,10 +5,12 @@ import pytest
 
 import auto_routes as ar
 import domain_policy
+import tunnel_dns
 
 
 @pytest.fixture(autouse=True)
 def configured(monkeypatch):
+    tunnel_dns.entry.cache_clear()
     monkeypatch.setattr(ar, "progress", {})
     monkeypatch.setattr(ar, "published", {})
     monkeypatch.setattr(ar, "desktop_ready", False)
@@ -59,7 +61,7 @@ def test_offline_overrides_stored_ip_and_domain(monkeypatch):
     state["a"]["online"] = True
     rules = manager.build_mihomo_config({}, channels, fixed)["rules"]
     assert "IP-CIDR,192.0.2.15/32,ch-a,no-resolve" in rules
-    assert "DOMAIN-SUFFIX,internal.campus.example,ch-a" in rules
+    assert "DOMAIN-SUFFIX,internal.campus.example,ch-domain-policy" in rules
 
 
 def test_dante_growth_cooldown_and_parent_gate(monkeypatch):
@@ -111,13 +113,101 @@ def test_nested_startup_owns_policy_until_supervisor(monkeypatch):
     run.assert_called_once_with(client, "sh", "-c", protection.NETWORK_POLICY, "policy", "192.0.2.15")
 
 
+def dns_record(dt="tunnelHostRc|hostDNS", address="10.1.1.8"):
+    return dict(type="dns response", domain="a.campus.example", qt="A", dt=dt,
+                conn="20.0.0.1:32000-198.18.255.1:53",
+                res={"answers": [f"a.campus.example. 3600 IN A {address}"]})
+
+
 def test_tunnel_dns_does_not_confuse_two_fake_ip_pools():
-    assert domain_policy.destination("h.research.example", "198.18.0.55", "tunnelFakeRc|fakeIP", "b") == (
-        "vpn-b", 1080, "198.18.0.55")
-    assert domain_policy.destination("www.campus.example", "198.18.1.5", "outer", "a") == (
-        "host.docker.internal", 22812, "www.campus.example")
+    args = ("a.campus.example", "198.18.255.1", [ip_network("198.18.0.0/15")])
+    assert tunnel_dns.decision(dns_record(), *args) == ("10.1.1.8", 3600)
+    record = dns_record("tunnelFakeRc|fakeIP", "198.18.0.55")
+    assert tunnel_dns.decision(record, *args) == ("198.18.0.55", 3600)
+    for invalid in [dns_record(address="198.18.0.55"), record | {"domain": "other.example"},
+                    record | {"conn": "20.0.0.1:32000-127.0.0.11:53"}, record | {"qt": "AAAA"},
+                    record | {"dt": "unknown"}, record | {"res": {"answers": []}}]:
+        with pytest.raises(ValueError):
+            tunnel_dns.decision(invalid, *args)
+
+
+def test_configurable_resolver_and_pool(monkeypatch):
+    import manager
+    import json
+    client = Mock()
+    monkeypatch.setattr(manager, "dc", Mock())
+    manager.dc.containers.get.return_value = client
+    record = dns_record(address="192.0.2.3") | {"conn": "20.0.0.1:32000-10.1.0.2:53"}
+    client.exec_run.return_value = Mock(exit_code=0, output=json.dumps(record).encode())
+    options = dict(dns_server="10.1.0.2", fake_ip_ranges=["192.0.2.0/24"])
     with pytest.raises(ValueError):
-        domain_policy.destination("a.campus.example", None, "tunnelHostRc|hostDNS", "a")
+        tunnel_dns.lookup("a", "a.campus.example", options)
+    assert client.exec_run.call_args.args[0][-2:] == ["a.campus.example", "10.1.0.2"]
+    client.exec_run.return_value.exit_code = 1
+    with pytest.raises(ValueError):
+        tunnel_dns.lookup("a", "a.campus.example", {})
+
+
+def test_fixed_rules_and_probe_bypass_socks_dns(monkeypatch):
+    import manager
+    channel = dict(name="Campus", server="https://vpn.campus.example", suffix="campus.example")
+    ar.SETTINGS["channels"] = [channel]
+    monkeypatch.setattr(ar, "current", {"a": dict(name="Campus", online=True, networks=[])})
+    monkeypatch.setattr(ar, "ENABLED", True)
+    fixed = [dict(kind="domain", pattern="a.campus.example", enabled=True, channel_id="a")]
+    monkeypatch.setattr(ar.store, "effective_rules", lambda: fixed)
+    rules = manager.build_mihomo_config({}, [dict(id="a", **channel)], fixed)["rules"]
+    assert "DOMAIN-SUFFIX,a.campus.example,ch-domain-policy" in rules
+    lookup = Mock(return_value=("10.1.1.8", 3600))
+    monkeypatch.setattr(tunnel_dns, "lookup", lookup)
+    from unittest.mock import MagicMock
+    dial = MagicMock()
+    monkeypatch.setattr(tunnel_dns.socks, "create_connection", dial)
+    domain_policy.connect("a.campus.example", 443)
+    assert dial.call_args.args[0] == ("10.1.1.8", 443)
+    assert dial.call_args.kwargs["proxy_rdns"] is False
+    dial.return_value.__enter__.return_value.makefile.return_value.read.return_value = b"SSH-"
+    assert manager._probe_once(dict(id="a", name="Campus", probe_url="ssh://a.campus.example:22"))[0]
+    assert dial.call_args.args[0] == ("10.1.1.8", 22)
+    assert lookup.call_count == 1
+    tunnel_dns.entry.cache_clear()
+    lookup.return_value = (None, 0)
+    with pytest.raises(ValueError):
+        domain_policy.connect("a.campus.example", 443)
+    domain_policy.connect("public.campus.example", 443)
+    assert dial.call_args.kwargs["proxy_addr"] == "host.docker.internal"
+    assert dial.call_args.args[0] == ("public.campus.example", 443)
+    ar.current["a"]["online"] = False
+    with pytest.raises(ValueError):
+        domain_policy.connect("a.campus.example", 443)
+
+
+@pytest.mark.parametrize("ttl,limit", [(60, 5), (3, 30), (0, 30), (15, 0)])
+def test_dns_cache_respects_ttl_and_channel(monkeypatch, ttl, limit):
+    lookup = Mock(return_value=("10.0.0.2", ttl))
+    monkeypatch.setattr(tunnel_dns, "lookup", lookup)
+    now = Mock(return_value=100)
+    monkeypatch.setattr(tunnel_dns, "time", Mock(monotonic=now))
+    record = tunnel_dns.entry("a", "h.example")
+    options = dict(dns_cache_seconds=limit)
+    assert not record.read("a", "h.example", options)[1]
+    assert record.read("a", "h.example", options)[1] == bool(min(ttl, limit))
+    assert not tunnel_dns.entry("b", "h.example").read("b", "h.example", options)[1]
+    now.return_value += min(ttl, limit)
+    assert not record.read("a", "h.example", options)[1]
+
+
+def test_failed_cache_hit_refreshes_once_without_public_fallback(monkeypatch):
+    lookup = Mock(side_effect=[("10.1.0.1", 120), ("10.1.0.2", 120), (None, 0)])
+    monkeypatch.setattr(tunnel_dns, "lookup", lookup)
+    dial = Mock(side_effect=["ok", OSError(), "new", OSError()])
+    monkeypatch.setattr(tunnel_dns, "connect_ip", dial)
+    assert tunnel_dns.dial("a", "h.example", 22, {}) == "ok"
+    assert tunnel_dns.dial("a", "h.example", 22, {}) == "new"
+    dial.assert_called_with("a", "10.1.0.2", 22)
+    with pytest.raises(OSError):
+        tunnel_dns.dial("a", "h.example", 22, {})
+    assert lookup.call_count == 3
 
 
 def test_offline_channel_keeps_destinations_protected():

@@ -24,6 +24,9 @@ CHANNEL = [
     ("suffix", "域名后缀", "campus.example"),
     ("probe", "内网探测", "tls://portal.campus.example:443"),
     ("verify", "分流验证（可选）", "ssh://192.0.2.20:22"),
+    ("dns_server", "隧道 DNS（可选）", "aTrust 内部地址，默认 198.18.255.1"),
+    ("dns_cache_seconds", "DNS 缓存上限", "秒，默认 20，0 关闭"),
+    ("fake_ip_ranges", "额外 Fake-IP 网段", "IPv4 CIDR，多个用英文逗号分隔"),
 ]
 INNER = [
     ("image", "本地镜像", "local/univpn:10781.21.0.0831"),
@@ -241,14 +244,15 @@ class Wizard:
         item = channels[index] if index is not None else {}
         win = self.dialog("编辑 aTrust" if item else "添加 aTrust")
         text(win, "右侧为填写示例。请勿在地址中写入账号、密码或令牌。", MUTED).pack(anchor="w", pady=(0, 8))
-        form = fields(win, CHANNEL, item)
+        form = fields(win, CHANNEL, dict(item, fake_ip_ranges=", ".join(item.get("fake_ip_ranges", []))))
         chromium = tk.BooleanVar(value=item.get("chromium", False))
         ttk.Checkbutton(win, text="使用内置 Chromium 完成网页登录 / SSO", variable=chromium).pack(anchor="w", pady=8)
 
         def save():
             ch = values(form)
-            if not ch["verify"]:
-                ch.pop("verify")
+            for key in ("verify", "dns_server", "dns_cache_seconds", "fake_ip_ranges"):
+                if not ch[key]:
+                    ch.pop(key)
             if chromium.get() or "chromium" in item:
                 ch["chromium"] = chromium.get()
             new = channels.copy()
@@ -257,6 +261,10 @@ class Wizard:
             else:
                 new[index] = ch
             try:
+                if "dns_cache_seconds" in ch:
+                    ch["dns_cache_seconds"] = number(ch["dns_cache_seconds"], "DNS 缓存上限")
+                if "fake_ip_ranges" in ch:
+                    ch["fake_ip_ranges"] = [net.strip() for net in ch["fake_ip_ranges"].split(",")]
                 split.validate(dict(local=self.cfg["local"], channels=new))
                 split.validate(dict(local=self.cfg["local"], channels=[ch]), live=True)
             except ValueError as exc:

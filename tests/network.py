@@ -132,6 +132,23 @@ def main():
         assert client.exec_run(["ss", "-Hltn", "sport = :1080"]).output
         print("PASS: real Dante growth triggers isolation, then listener recovery")
 
+        # Poison only the disposable proxy's host lookup. The gateway sends a numeric SOCKS target.
+        proxy_ip = client.attrs["NetworkSettings"]["Networks"][network.name]["IPAddress"]
+        run(client, "sh", "-ec", "echo '198.18.1.15 portal.campus.example' >> /etc/hosts")
+        run(server, "sh", "-ec", 'echo "$1 vpn-campus" >> /etc/hosts', "fixture", proxy_ip)
+        run(server, "python", "-c", """
+import sys
+from unittest.mock import patch
+import tunnel_dns
+
+address = sys.argv[1]
+with patch.object(tunnel_dns, "lookup", return_value=(address, 60)):
+    with tunnel_dns.dial("campus", "portal.campus.example", 8000, {}) as sock:
+        sock.sendall(b"GET / HTTP/1.0\\r\\nHost: portal.campus.example\\r\\n\\r\\n")
+        assert sock.recv(100).startswith(b"HTTP/1.0 200")
+""", host)
+        print("PASS: numeric SOCKS target survives poisoned Dante hostname resolution")
+
         run(client, "sh", "-c", NETWORK_POLICY, "policy", "192.0.2.15")
         run(client, "ip", "route", "add", "default", "dev", "utun7")
         assert client.exec_run(["ip", "route", "get", "192.0.2.15"]).exit_code

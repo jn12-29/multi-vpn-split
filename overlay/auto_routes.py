@@ -13,6 +13,7 @@ import yaml
 
 import store
 import limits
+import tunnel_dns
 from nested_health import Health
 from protection import Monitor
 from recovery import Recovery, stopped
@@ -65,6 +66,8 @@ def filtered(routes, protected):
 def protected_networks(dc):
     result = set(RESERVED)
     result.update(map(ip.ip_network, SETTINGS["local"]["exclude"]))
+    for channel in SETTINGS["channels"]:
+        result.update(map(ip.ip_network, channel.get("fake_ip_ranges", [])))
     for network in dc.networks.list():
         for entry in network.attrs["IPAM"].get("Config") or []:
             subnet = entry.get("Subnet")
@@ -196,7 +199,15 @@ def merge_rules(rules, snapshot, channels):
     active = [r for r in generated if r["channel_id"] is not None]
     managed = {ch["id"] for ch in channels if ch.get("name") in SUFFIXES}
     offline = {cid for cid in managed | snapshot.keys() if cid not in snapshot or not can_forward(snapshot[cid])}
-    fixed = [dict(r, channel_id=None) if r["channel_id"] in offline else r for r in rules]
+    fixed = []
+    for rule in rules:
+        cid = rule["channel_id"]
+        if cid in offline:
+            fixed.append(dict(rule, channel_id=None))
+        elif cid in managed and rule["kind"] == "domain":
+            fixed.append(dict(rule, channel_id=CLASSIFIER))
+        else:
+            fixed.append(rule)
     return blocked + fixed + active
 
 
@@ -223,14 +234,15 @@ def _sync(force):
     previous = current
     if not previous and STATE.exists():
         previous = json.loads(STATE.read_text())
+    if force:
+        tunnel_dns.entry.cache_clear()
     state = discover(manager.dc, store.list_channels(), previous, force=force)
     # Only a routing change should reload Mihomo or touch the persisted route table.
     routing = {cid: {k: info[k] for k in ("name", "routes", "networks",
                                          "forwarding" if cid == INNER else "online")}
                for cid, info in state.items()}
     if routing != current:
-        import domain_policy
-        domain_policy.resolve.cache_clear()
+        tunnel_dns.entry.cache_clear()
         old = current
         current = routing
         try:
@@ -327,8 +339,6 @@ async def reconcile(wake):
         wake.clear()
         try:
             if force:
-                import domain_policy
-                domain_policy.resolve.cache_clear()
                 accelerate()
                 check_at = 0
             await asyncio.to_thread(sync, force)

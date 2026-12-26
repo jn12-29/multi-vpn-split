@@ -260,10 +260,12 @@ class ShellTests(unittest.TestCase):
             inputs = [e for row in win.winfo_children() for e in row.winfo_children()
                       if isinstance(e, install.ttk.Entry)]
             for entry, value in zip(inputs, ("Campus", "https://vpn.school.test/", "school.test",
-                                             "tls://portal.school.test:443")):
+                                             "tls://portal.school.test:443", "", "10.1.1.1", "0", "192.0.2.0/24")):
                 entry.insert(0, value)
             press(win, "保存通道")
             self.assertEqual(wizard.cfg["channels"][0]["name"], "Campus")
+            self.assertEqual(wizard.cfg["channels"][0]["dns_cache_seconds"], 0)
+            self.assertEqual(wizard.cfg["channels"][0]["fake_ip_ranges"], ["192.0.2.0/24"])
             wizard.nested()
             press(wizard.footer, "下一步  →")
             press(wizard.footer, "保存并部署")

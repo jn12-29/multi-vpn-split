@@ -13,6 +13,11 @@ exclude = []
 name = "Campus"
 server = "https://vpn.campus.example/"
 suffix = "campus.example"
+# aTrust tunnel DNS and maximum positive cache lifetime. Zero disables caching.
+# dns_server = "198.18.255.1"
+# dns_cache_seconds = 20
+# Extra synthetic IPv4 pools in addition to 198.18.0.0/15.
+# fake_ip_ranges = ["192.0.2.0/24"]
 probe = "tls://portal.campus.example:443"
 # Optional alternative for the end-to-end Clash check (requires a trusted certificate).
 # verify = "tls://office.campus.example:443"

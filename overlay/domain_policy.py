@@ -1,75 +1,51 @@
-"""HTTP CONNECT for uncatalogued organization names, used only by inner Mihomo."""
+"""HTTP CONNECT for fixed and discovered organization domains."""
 import asyncio
-from functools import lru_cache
-import time
-import ipaddress
-import json
 import logging
 import re
-
-import h11
-import socks
-
 from urllib.parse import urlsplit
 
+import h11
+
 import auto_routes
+import store
+import tunnel_dns
+from ruleutil import normalize_stored_rule
 
-log = logging.getLogger(__name__)
-LOOKUP = r"""
-set -eu
-host=$1
-log=/root/.aTrust/logs/xtunnel/dnsproxyAccess.log
-start=$(stat -c %s "$log")
-busybox nslookup -type=A "$host" 198.18.255.1 >/dev/null 2>&1 || true
-for n in {1..12}; do
-    record=$(tail -c "+$((start + 1))" "$log" |
-        grep -F "\"domain\":\"$host\"" | grep -F '"qt":"A"' |
-        grep -F '"type":"dns response"' | tail -1)
-    if test -n "$record"; then printf '%s\n' "$record"; exit; fi
-    sleep .1
-done
-exit 1
-"""
-
-def destination(host, address, classification, cid):
-    if "tunnel" in classification.lower() and address:
-        return ("vpn-" + cid, 1080, str(ipaddress.IPv4Address(address)))
-    if classification == "outer":
-        return ("host.docker.internal", auto_routes.SETTINGS["local"]["return_port"], host)
-    raise ValueError("No confirmed aTrust decision")
+log = logging.getLogger("uvicorn.error.domain_policy")
 
 
-@lru_cache(maxsize=512)
-def resolve(host, cid, window):
-    """Reuse a tunnel decision for one refresh interval."""
-    import manager
-    container = manager.dc.containers.get("vpn-" + cid)
-    result = container.exec_run(["timeout", "7", "bash", "-c", LOOKUP, "lookup", host])
-    if result.exit_code:
-        raise ValueError("No DNS response from tunnel")
-    decision = json.loads(result.output)
-    answers = decision.get("res", {}).get("answers") or []
-    address = next((x.split()[-1] for x in answers if " IN A " in x), None)
-    if decision["domain"] != host:
-        raise ValueError("Unexpected DNS response")
-    return destination(host, address, decision["dt"], cid)
+def select(host):
+    """Apply the same longest-suffix and fixed-rule precedence as inner Mihomo."""
+    channels = {c["name"]: c for c in auto_routes.SETTINGS["channels"]}
+    if any(host == urlsplit(c["server"]).hostname for c in channels.values()):
+        raise ValueError("VPN bootstrap destination")
+    candidates = []
+    for rule in store.effective_rules():
+        if rule["kind"] != "domain" or not rule["enabled"]:
+            continue
+        normalized = normalize_stored_rule("domain", rule["pattern"])
+        if normalized:
+            candidates.append((normalized[1], rule["channel_id"], False))
+    for cid, info in auto_routes.current.items():
+        if info["name"] in channels:
+            candidates.append((channels[info["name"]]["suffix"], cid, True))
+    for suffix, cid, automatic in sorted(candidates, key=lambda row: -len(row[0])):
+        if host != suffix and not host.endswith("." + suffix):
+            continue
+        info = auto_routes.current.get(cid)
+        if not info or not info.get("online") or info["name"] not in channels:
+            break
+        return cid, channels[info["name"]], automatic
+    raise ValueError("No online VPN for domain")
 
 
 def connect(host, port):
     if not re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,252}", host) or not 0 < port <= 65535:
         raise ValueError("Invalid target")
-    for cid, info in auto_routes.current.items():
-        suffix = auto_routes.SUFFIXES.get(info["name"])
-        if not suffix or not info["online"] or not (host == suffix or host.endswith("." + suffix)):
-            continue
-        if host in {urlsplit(c["server"]).hostname for c in auto_routes.SETTINGS["channels"]}:
-            break
-        proxy, proxy_port, target = resolve(host, cid, int(time.monotonic() // 20))
-        sock = socks.create_connection((target, port), timeout=8, proxy_type=socks.SOCKS5,
-                                       proxy_addr=proxy, proxy_port=proxy_port, proxy_rdns=True)
-        sock.setblocking(False)
-        return sock
-    raise ValueError("Unknown VPN domain")
+    cid, channel, automatic = select(host)
+    sock = tunnel_dns.dial(cid, host, port, channel, allow_outer=automatic)
+    sock.setblocking(False)
+    return sock
 
 
 async def relay(reader, writer):

@@ -50,6 +50,20 @@ probe = "ssh://jump.research.example:22"
 | `recovery` | 在「端口与恢复策略」中设置等待时间和重试间隔，详见[自动恢复](recovery.md) |
 | `protection` | 可选。在 TOML 中设置每个 VPN 容器的资源上限、Dante 熔断和唤醒检查，向导保留这些设置 |
 
+## 隧道 DNS
+
+在向导「编辑 aTrust」中设置下列可选项，或在对应的 `[[channels]]` 表内添加。使用默认设置即可配合常见的 Clash Fake-IP 地址池。
+
+```toml
+dns_server = "198.18.255.1"
+dns_cache_seconds = 20
+fake_ip_ranges = []
+```
+
+- `dns_server` 是当前 aTrust 虚拟网卡接管的内部 DNS IPv4 地址。查询须经 `utun7`，且客户端须在 `dnsproxyAccess.log` 给出匹配的 A 记录分类。请勿填公共 DNS 或宿主机 DNS。
+- `dns_cache_seconds` 限制成功的隧道解析可复用多久，实际使用它与 DNS TTL 中的较小值。设为 0 可逐次查询。刷新、唤醒及路由变动会清空缓存。
+- `fake_ip_ranges` 在默认的 `198.18.0.0/15` 之外添加宿主机合成地址池，例如 `["192.0.2.0/24"]`。这些网段也从自动生成的 IP 路由中排除。aTrust 明确签发的隧道虚拟地址仅用于所属通道。
+
 ## 端口与探测
 
 四个本机端口依次对应管理台、容器内部 SOCKS 代理、Clash 回送、UniVPN 桌面。端口必须互不相同，范围是 1024 到 65535。默认只在本机回环使用。局域网和 VPN 地址重叠时，优先核实 `exclude`，不要把需要访问的内网段一并排除。

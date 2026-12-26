@@ -83,7 +83,20 @@ def validate(cfg, live=False):
     validate_local(cfg["local"])
     names, suffixes = set(), set()
     for ch in cfg["channels"]:
-        fields(ch, ("name", "server", "suffix", "probe"), ("chromium", "verify"))
+        fields(ch, ("name", "server", "suffix", "probe"),
+               ("chromium", "verify", "dns_server", "dns_cache_seconds", "fake_ip_ranges"))
+        if "dns_server" in ch:
+            if not isinstance(ch["dns_server"], str):
+                raise ValueError("dns_server must be an IPv4 address")
+            ipaddress.IPv4Address(ch["dns_server"])
+        ttl = ch.get("dns_cache_seconds", 20)
+        if type(ttl) is not int or ttl < 0:
+            raise ValueError("dns_cache_seconds must be a non-negative integer")
+        ranges = ch.get("fake_ip_ranges", [])
+        if not isinstance(ranges, list) or not all(isinstance(n, str) for n in ranges):
+            raise ValueError("fake_ip_ranges must be a list of IPv4 networks")
+        for net in ranges:
+            ipaddress.IPv4Network(net)
         if "verify" in ch:
             endpoint(ch["verify"], ("tls", "ssh"))
         name, suffix = ch["name"], ch["suffix"]

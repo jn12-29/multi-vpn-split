@@ -1,5 +1,5 @@
 diff --git a/app/adapters.py b/app/adapters.py
-index e60c9fe..32d300c 100644
+index e60c9fe..ae530e4 100644
 --- a/app/adapters.py
 +++ b/app/adapters.py
 @@ -60,6 +60,16 @@ def _build_hagb(ch, spec, vnc_pwd, vpn_net):
@@ -20,7 +20,7 @@ index e60c9fe..32d300c 100644
  
  
 diff --git a/app/adapters.yaml b/app/adapters.yaml
-index f08eb44..792615e 100644
+index f08eb44..6fa8d07 100644
 --- a/app/adapters.yaml
 +++ b/app/adapters.yaml
 @@ -31,7 +31,7 @@ adapters:
@@ -73,59 +73,8 @@ index 1319d53..1959e50 100644
      if general.get("mode") != config.get("mode", "rule"): return False
      live_rules = rules.get("rules")
      if not isinstance(live_rules, list) or len(live_rules) != len(config["rules"]): return False
-diff --git a/app/hagb_dns_recover.sh b/app/hagb_dns_recover.sh
-index fa0c2eb..15ff4d7 100644
---- a/app/hagb_dns_recover.sh
-+++ b/app/hagb_dns_recover.sh
-@@ -8,9 +8,8 @@ scheme=$3
- tun=$4
- case "$host" in ''|*[!a-zA-Z0-9.-]*) exit 2;; esac
- case "$port" in ''|*[!0-9]*) exit 2;; esac
--case "$scheme" in http|https) ;; *) exit 2;; esac
-+case "$scheme" in http|https) command -v curl >/dev/null;; ssh|tls) ;; *) exit 2;; esac
- case "$tun" in tun0|utun7) ;; *) exit 2;; esac
--command -v curl >/dev/null
- command -v flock >/dev/null
- test -s /run/danted.conf
- exec 9>/run/vpnmgr-dns-recovery.lock
-@@ -18,7 +17,11 @@ flock -n 9 || exit 0
- 
- # 地址只用于排除尚未登录的占位接口,不作为登录成功或重登判据。
- ip -4 -o addr show dev "$tun" 2>/dev/null | awk '$4 !~ /^10\.0\.0\.1\// {ok=1} END {exit !ok}' || exit 0
--resolved=$(timeout 3 getent ahostsv4 "$host" | awk 'NR==1{print $1}')
-+case "$scheme" in
-+    ssh) resolved=$(timeout 3 getent -s dns ahostsv4 "$host" | awk 'NR==1{print $1}');;
-+    tls) resolved=$host;;
-+    *) resolved=$(timeout 3 getent ahostsv4 "$host" | awk 'NR==1{print $1}');;
-+esac
- test -n "$resolved" || exit 0
- generation=$(awk '{print $22}' /proc/1/stat)
- now=$(date +%s)
-@@ -32,7 +35,21 @@ if test "$last_generation" = "$generation" && test "$((now-last_time))" -lt 20;
- fi
- 
- listening() { ss -H -ltn 'sport = :1080' | grep -q .; }
--if listening; then
-+if test "$scheme" = ssh || test "$scheme" = tls; then
-+    ip -4 route get "$resolved" | grep -q " dev $tun " || exit 0
-+    if test "$scheme" = ssh; then
-+        # Only cache an address that actually speaks SSH over the current tunnel.
-+        banner=$(timeout 4 bash -c 'head -c 4 <"/dev/tcp/$1/$2"' _ "$resolved" "$port")
-+        test "$banner" = SSH- || exit 0
-+        awk '$NF != "#vpnmgr-ssh"' /etc/hosts >/run/vpnmgr-hosts
-+        printf '%s %s #vpnmgr-ssh\n' "$resolved" "$host" >>/run/vpnmgr-hosts
-+        cat /run/vpnmgr-hosts >/etc/hosts
-+    else
-+        src=$(ip -4 -o addr show dev "$tun" | awk 'NR==1{split($4,a,"/");print a[1]}')
-+        curl -ksS --interface "$src" -o /dev/null --max-time 5 "https://$host:$port/" || exit 0
-+    fi
-+    sed -i -e "/^external: /d" -e '/^external.rotation:/d' -e "/^internal: 0.0.0.0/a external: $tun" /run/danted.conf
-+elif listening; then
-     # 对照同一代理:域名失败,绕过 Dante DNS 的字面 IP 成功,才允许清缓存。
-     # 仅测根路径建立 HTTP 通路;真实 probe_url 的成功仍由调用者重试确认。
-     url="$scheme://$host:$port/"
 diff --git a/app/main.py b/app/main.py
-index 97d8b70..288d0f9 100644
+index 97d8b70..a7d8ffe 100644
 --- a/app/main.py
 +++ b/app/main.py
 @@ -17,13 +17,15 @@ import yaml
@@ -188,7 +137,9 @@ index 97d8b70..288d0f9 100644
  @app.get("/api/vpn-types")
  def vpn_types():
      return registry.list_adapters()
-@@ -260,7 +288,9 @@ def login(cid):
+@@ -258,9 +286,11 @@ def login(cid):
+     if port != ch.get("novnc_port"):
+         store.set_novnc_port(cid, port)    # 回写,保持概览/详情端口显示一致
      manager.ensure_novnc_bridge(cid)   # arm64 镜像 websockify 自愈,否则 noVNC 连不上
 +    if auto_routes.ENABLED:
 +        auto_routes.accelerate()
@@ -199,13 +150,16 @@ index 97d8b70..288d0f9 100644
      url = (f"http://127.0.0.1:{port}/vnc.html"
             f"?path=websockify/&autoconnect=true&resize={resize}&password={ch['vnc_password']}")
      return {"url": url}
-@@ -499,4 +527,4 @@
+@@ -498,7 +528,7 @@ def _patch_rules(b):
+ 
  @app.post("/api/channels/{cid}/start")
  @channel_state.serialized
 -def start(cid):
 +def start(cid, reuse: bool = False):
      # hagb(EC/aTrust)的守护进程与 oss 经 exec 注入的隧道都扛不住原地 docker start
-@@ -519,6 +547,7 @@ def start(cid):
+     # (守护进程不重新初始化、注入的客户端进程丢失)→ 容器崩退码 1 或起来无隧道。
+     # 「启动/重启」一律重建容器(docker run fresh,复用同卷/MAC/hostname),才是能恢复的原语。
+@@ -519,7 +549,8 @@ def start(cid):
          runtime = registry.get(ch["vpn_type"]).get("runtime")
      except KeyError:
          runtime = None
@@ -214,6 +168,7 @@ index 97d8b70..288d0f9 100644
 +    if (runtime == "byo" or resume_client) and ch.get("container_id"):
          try: manager.start(cid)
          except Exception as e:
+             store.set_status(cid, 'error')
 @@ -827,6 +858,34 @@ def api_proxies():
      return {"proxies": manager.proxies()}
  
@@ -250,77 +205,35 @@ index 97d8b70..288d0f9 100644
  def clash_provider():
      # 命门:provider 的 IP-CIDR 不带 no-resolve(外层 Clash 的 RULE-SET,...,no-resolve 集合级统一施加)。
 diff --git a/app/manager.py b/app/manager.py
-index 6c4d4a8..a9adf05 100644
+index 6c4d4a8..4f1e53b 100644
 --- a/app/manager.py
 +++ b/app/manager.py
-@@ -3,6 +3,8 @@ import os
+@@ -3,6 +3,7 @@ import os
  import copy
  import io
  import socket
-+import socks
 +import ssl
  import tarfile
  import tempfile
  import threading
-@@ -24,6 +26,7 @@ import registry
+@@ -24,6 +25,8 @@ import registry
  import adapters
  import replacement_store
  import config_apply
 +import auto_routes
++import tunnel_dns
  import replacement_docker
  from ruleutil import normalize_stored_rule
  
-@@ -267,11 +270,12 @@ def _recover_hagb_dns(ch):
-             return False
-         url = urlsplit(ch.get("probe_url", ""))
-         host = url.hostname
--        if not host or url.scheme not in ("http", "https"):
-+        if not host or url.scheme not in ("http", "https", "ssh", "tls"):
-             return False
-         try:
-             ipaddress.ip_address(host)
--            return False
-+            if url.scheme != "tls":
-+                return False
-         except ValueError:
-             pass
-         port = url.port or (443 if url.scheme == "https" else 80)
-@@ -283,11 +287,21 @@ def _recover_hagb_dns(ch):
-         return False
- 
- 
-+_CAMPUS_DNS = Path(__file__).with_name("campus_dns.sh").read_text()
-+
-+
- def probe(ch):
--    first = _probe_once(ch)
--    if not first[0] and _recover_hagb_dns(ch):
--        return _probe_once(ch)  # 恢复动作本身不算登录成功。
--    return first
-+    result = _probe_once(ch)
-+    if not result[0] and _recover_hagb_dns(ch):
-+        result = _probe_once(ch)
-+    if result[0] and ch.get("vpn_type") == "atrust_chromium":
-+        domains = [r["pattern"] for r in store.list_rules(ch["id"])
-+                   if r["enabled"] and r["kind"] == "domain"
-+                   and normalize_stored_rule("domain", r["pattern"])]
-+        dc.containers.get(ch["container_id"]).exec_run(
-+            ["timeout", "10", "bash", "-c", _CAMPUS_DNS, "campus-dns", *domains],
-+            user="root")
-+    return result
- 
- 
- def _probe_once(ch):
-@@ -298,6 +312,23 @@ def _probe_once(ch):
+@@ -298,6 +301,22 @@ def _probe_once(ch):
      try:
          t0 = time.monotonic()
          # verify=False:连通性探活,内网目标多为自签证书,不应因证书校验失败误判为不通。
 +        target = urlsplit(ch["probe_url"])
 +        if target.scheme in ("ssh", "tls", "tcp"):
-+            with socks.create_connection(
-+                (target.hostname, target.port), timeout=6, proxy_type=socks.SOCKS5,
-+                proxy_addr=f"vpn-{ch['id']}", proxy_port=1080, proxy_rdns=True
-+            ) as conn:
++            settings = next((item for item in auto_routes.SETTINGS.get("channels", [])
++                             if item["name"] == ch.get("name")), {})
++            with tunnel_dns.dial(ch["id"], target.hostname, target.port, settings) as conn:
 +                if target.scheme == "ssh":
 +                    if conn.makefile("rb").read(4) != b"SSH-":
 +                        return False, None
@@ -335,7 +248,7 @@ index 6c4d4a8..a9adf05 100644
          r = requests.get(ch["probe_url"], proxies={"http": px, "https": px},
                           timeout=6, verify=False)
          ms = int((time.monotonic() - t0) * 1000)
-@@ -352,6 +383,12 @@ def build_mihomo_config(base, chs, rules):
+@@ -352,6 +371,12 @@ def build_mihomo_config(base, chs, rules):
           "server": f"vpn-{c['id']}", "port": 1080, "udp": True}
          for c in chs
      ]
@@ -348,12 +261,13 @@ index 6c4d4a8..a9adf05 100644
      base["proxy-groups"] = []
      # enabled 规则拆两桶:domain 桶按标签数降序、同级保持输入序(ORDER BY id),整体在前;ip 桶按 CIDR
      # 前缀长度全局降序、同长度稳定保序(sorted 稳定)。输出:domain 全部→ip 全部→MATCH 恒最后。
-@@ -371,9 +408,15 @@ def build_mihomo_config(base, chs, rules):
+@@ -370,10 +395,16 @@ def build_mihomo_config(base, chs, rules):
+         (ips if kind == "ip" else domains).append(item)
      domains = sorted(domains, key=lambda r: len(r["pattern"].split(".")), reverse=True)
      ips = sorted(ips, key=lambda r: _cidr_prefix_len(r["pattern"]), reverse=True)
 -    out = [f"DOMAIN-SUFFIX,{r['pattern']},ch-{r['channel_id']}" for r in domains]
-+    out = [f"DOMAIN-SUFFIX,{r['pattern']}," + ("ch-" + r["channel_id"] if r["channel_id"] else "REJECT") for r in domains]
 -    out += [f"IP-CIDR,{r['pattern']},ch-{r['channel_id']},no-resolve" for r in ips]
++    out = [f"DOMAIN-SUFFIX,{r['pattern']}," + ("ch-" + r["channel_id"] if r["channel_id"] else "REJECT") for r in domains]
 +    seen = set()
 +    for r in ips:
 +        if r["pattern"] in seen:
@@ -380,7 +294,7 @@ index fd68706..4019f78 100644
  docker==7.1.0
  requests==2.32.5
 diff --git a/app/static/index.html b/app/static/index.html
-index 996cb29..7c288e3 100644
+index 996cb29..9eb49e1 100644
 --- a/app/static/index.html
 +++ b/app/static/index.html
 @@ -24,9 +24,20 @@
@@ -423,7 +337,7 @@ index 996cb29..7c288e3 100644
  </body>
  </html>
 diff --git a/app/static/routing-table.html b/app/static/routing-table.html
-index 62ed672..01312e4 100644
+index 62ed672..239e915 100644
 --- a/app/static/routing-table.html
 +++ b/app/static/routing-table.html
 @@ -97,6 +97,17 @@
@@ -488,7 +402,9 @@ diff --git a/tests/test_manager.py b/tests/test_manager.py
 index 7fa3992..fe7a022 100644
 --- a/tests/test_manager.py
 +++ b/tests/test_manager.py
-@@ -18,5 +18,5 @@ def test_rebuild_emits_domain_and_ip_rules(make_channel, monkeypatch, mihomo_con
+@@ -16,7 +16,7 @@ def test_rebuild_emits_domain_and_ip_rules(make_channel, monkeypatch, mihomo_con
+     assert "ch-c1" in names
+     assert "DOMAIN-SUFFIX,weidu-crm.com,ch-c1" in cfg["rules"]
      assert "IP-CIDR,10.20.0.0/16,ch-c1,no-resolve" in cfg["rules"]
 -    assert cfg["rules"][-1] == "MATCH,DIRECT"
 +    assert cfg["rules"][-1] == "MATCH,REJECT"
